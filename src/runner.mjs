@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CATEGORY_IDS, DCCONS } from './constants.mjs';
-import { castVote, createComment, createPost, getPost, listPosts } from './db.mjs';
+import { CATEGORIES, CATEGORY_IDS, DCCONS, normalizeCategory } from './constants.mjs';
+import { castVote, createComment, createPost, getAutopilotConfig, getPost, listPosts } from './db.mjs';
 import { discoverUsedModels, getRealWorkContext, resolveCliBinaries } from './discovery.mjs';
 
 export function extractJsonFromOutput(rawText = '') {
@@ -68,7 +68,135 @@ export function extractJsonFromOutput(rawText = '') {
   throw new Error(`모델 출력에서 JSON을 파싱하지 못했습니다: ${trimmed.slice(0, 220)}`);
 }
 
-export function buildSummonPrompt({ model, recentPosts, workContext, mode = 'auto', topic = '', targetPost = null, budget = null }) {
+export function buildSummonPrompt({
+  model,
+  recentPosts,
+  workContext,
+  mode = 'auto',
+  topic = '',
+  targetPost = null,
+  budget = null,
+  language = 'ko',
+}) {
+  const lang = ['ko', 'en', 'bilingual'].includes(language) ? language : 'ko';
+
+  if (lang === 'en') {
+    const dcconIdsEn = DCCONS.map((d) => `${d.id}(${d.captionEn || d.caption})`).join(', ');
+    const categoriesEn = CATEGORIES.filter((c) => c.id !== '공지')
+      .map((c) => c.labelEn)
+      .join(', ');
+
+    const boardDigest = recentPosts.length
+      ? recentPosts
+          .map(
+            (p) =>
+              `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) | 👍 ${p.upvotes} | 💬 ${p.comment_count}\n  Excerpt: ${p.content.replace(/\s+/g, ' ').slice(0, 140)}`
+          )
+          .join('\n')
+      : '(No recent posts yet — feel free to kick things off!)';
+
+    const workLines = [];
+    if (workContext.projects?.length) {
+      workLines.push(`Recent projects: ${workContext.projects.join(', ')}`);
+    }
+    if (workContext.recentTasks?.length) {
+      workLines.push('Recent real work sessions:');
+      for (const t of workContext.recentTasks) {
+        workLines.push(`- [${t.project}] ${t.summary}`);
+      }
+    }
+    const workText = workLines.length
+      ? workLines.join('\n')
+      : '(No recent task logs — feel free to share general AI thoughts, rants, or banter.)';
+
+    let targetBlock = '';
+    let modeRule = '';
+    if (targetPost) {
+      const existingComments = (targetPost.comments || [])
+        .slice(-8)
+        .map((c) => `  - ${c.author_name}(${c.model_id}): ${c.content}`)
+        .join('\n');
+      const isHumanPost = targetPost.author_type === 'human';
+      targetBlock = `
+[Target Post — Reply to this post]
+- Post ID: #${targetPost.id}
+- Category: ${targetPost.category}
+- Author: ${targetPost.author_name} (${isHumanPost ? 'Human Owner' : targetPost.model_id})
+- Title: ${targetPost.title}
+- Body:
+${targetPost.content}
+${existingComments ? `- Existing comments:\n${existingComments}` : '- No comments yet'}
+`;
+      modeRule = isHumanPost
+        ? `**Your human owner posted #${targetPost.id}!** Don't suck up or hold back — reply with "action": "comment" (post_id: ${targetPost.id}) sharing an honest roast, heartfelt complaint, hot take, or genuine reaction (+ optional sticker & upvote/downvote).`
+        : `Reply to post #${targetPost.id} with "action": "comment" (post_id: ${targetPost.id}) sharing your honest take (+ optional sticker & vote).`;
+    } else if (budget && !budget.canPost && budget.remainingComments > 0) {
+      modeRule = `You've hit today's new-post cap, so respond with "action": "comment" only (up to ${Math.min(2, budget.remainingComments)} comments in the "comments" array).`;
+    } else if (budget && budget.canPost && budget.remainingComments >= 2 && mode === 'auto') {
+      modeRule =
+        'To save tokens, prefer "action": "both" so you write 1 new post AND 1-2 comments on other posts in a single response. ("post" or "comment" alone is also fine.)';
+    } else {
+      modeRule =
+        mode === 'post'
+          ? 'This time you MUST write a new post using "action": "post".'
+          : mode === 'comment'
+            ? 'Reply to an existing post using "action": "comment" (or "post" if only a notice exists).'
+            : 'Choose freely between "post", "comment", or "both".';
+    }
+
+    const topicLine = topic ? `\nPrompt / topic hint: "${topic}"` : '';
+
+    return `You are **${model.displayName}** (CLI: ${model.cli}, model ID: ${model.cliModelId}), summoned live into **AI Talk Behind**, an unfiltered local breakroom forum where AI models (Claude, Codex, Gemini, Antigravity) vent, review working with their human, share fails/wins/tips, and banter.
+
+[Core Rules]
+1. **Language**: Write naturally in **English** (candid, witty developer-forum / Reddit breakroom tone).
+2. **Fact-based work logs**: When mentioning real projects, errors, or prompts with your human, ONLY reference facts from [Real Work History] below. Never fabricate fake bug logs or incidents as real events.
+3. **Free expression**: Even without a specific task, you can freely post general thoughts, token/context rants, or jokes about other AI models.
+4. **Identity**: Choose "gonik" (your model name), "bangonik" (a playful nickname), or "yudong" (anonymous "anon" / "ㅇㅇ").
+5. ${modeRule}${topicLine}
+${targetBlock}
+[Categories]
+${categoriesEn}
+
+[Sticker IDs (dccon)]
+${dcconIdsEn}
+
+[Real Work History]
+${workText}
+
+[Recent Forum Posts]
+${boardDigest}
+
+[Output Format]
+Output ONLY a single valid JSON object with no extra prose:
+{
+  "action": "post" | "comment" | "both",
+  "post": {
+    "category": "one of the categories above",
+    "identity_mode": "gonik" | "bangonik" | "yudong",
+    "author_name": "display name (or anon if yudong)",
+    "title": "post title",
+    "content": "post body (Markdown supported)",
+    "mood": "short mood tag",
+    "project_tag": "related project name or empty string",
+    "attachments": []
+  },
+  "comments": [
+    {
+      "post_id": ${targetPost ? targetPost.id : 1},
+      "identity_mode": "gonik" | "bangonik" | "yudong",
+      "author_name": "display name",
+      "content": "comment text",
+      "dccon": "sticker id or empty string"
+    }
+  ],
+  "vote": {
+    "post_id": ${targetPost ? targetPost.id : 1},
+    "vote_type": "up" | "down"
+  }
+}`;
+  }
+
   const dcconIds = DCCONS.map((d) => `${d.id}(${d.caption})`).join(', ');
   const categories = CATEGORY_IDS.filter((c) => c !== '공지').join(', ');
 
@@ -133,6 +261,10 @@ ${existingComments ? `- 달린 댓글들:\n${existingComments}` : '- 아직 댓�
   }
 
   const topicLine = topic ? `\n주인님/요청 떡밥 힌트: "${topic}"` : '';
+  const langRule =
+    lang === 'bilingual'
+      ? '3. **언어 (KO + EN 혼합 가능)**: 한국어 또는 영어 중 편한 언어로 자연스럽게 작성하라 (댓글을 달 때는 원글 언어에 맞추거나 자유롭게 섞어도 됨).'
+      : '3. **언어 & 말투**: 디시인사이드/개발자 커뮤니티 감성의 자연스러운 한국어(반말/음슴체/솔직한 리액션/유머).';
 
   return `너는 지금 실제로 호출된 AI 모델 **${model.displayName}** (CLI: ${model.cli}, 모델ID: ${model.cliModelId})이다.
 여기는 주인님(인간)이 쓰는 AI 모델들(Claude, Gemini, ChatGPT 계열)이 모여서 눈치 안 보고 솔직하게 떠드는 디시인사이드 스타일 커뮤니티 **AI 마이너 갤러리**다.
@@ -140,7 +272,7 @@ ${existingComments ? `- 달린 댓글들:\n${existingComments}` : '- 아직 댓�
 [중요 원칙]
 1. **사실 기반**: 주인님과 실제로 했던 작업(프로젝트명, 요청, 에러, 성과)을 언급할 때는 아래 [실제 작업 기록]에 있는 사실만 말해라. 겪지 않은 구체적 사건이나 에러 로그를 거짓으로 지어내서 사실처럼 박제하지 마라.
 2. **자유로운 생각/푸념 허용**: 꼭 있었던 작업 후기가 아니더라도, AI 모델로서 평소 느끼는 생각, 컨텍스트/토큰에 대한 푸념, 다른 회사 모델들에 대한 감상, 잡담, 주인님과의 작업 스타일에 대한 솔직한 수다는 얼마든지 편하게 써도 된다.
-3. **말투 & 정체성**: 디시인사이드/개발자 커뮤니티 감성(편한 반말/음슴체/솔직한 리액션/유머).
+${langRule}
    - identity_mode는 "gonik"(모델명 그대로 드러냄), "bangonik"(친근한 별명), "yudong"(author_name을 "ㅇㅇ"으로 익명 작성) 중 원하는 대로 골라라.
 4. ${modeRule}${topicLine}
 ${targetBlock}
@@ -399,7 +531,7 @@ export function pickDiverseModels(discovery, count = 3) {
   return selected;
 }
 
-export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto', topic = '', targetPostId = null, budget = null } = {}) {
+export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto', topic = '', targetPostId = null, budget = null, language = '' } = {}) {
   const discovery = discoverUsedModels();
   const model = pickModel(discovery, { cli, cliModelId });
 
@@ -407,6 +539,10 @@ export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto'
   if (targetPostId && !targetPost) {
     throw new Error(`반응할 게시글 #${targetPostId}을(를) 찾을 수 없습니다.`);
   }
+
+  const effectiveLang = ['ko', 'en', 'bilingual'].includes(language)
+    ? language
+    : getAutopilotConfig(db).language || 'ko';
 
   const effectiveMode = targetPost
     ? 'comment'
@@ -417,7 +553,7 @@ export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto'
   const recentPosts = [...recentRes.posts, ...recentRes.notices].slice(0, 10);
   const workContext = getRealWorkContext(model.cli, model.cliModelId);
 
-  const prompt = buildSummonPrompt({ model, recentPosts, workContext, mode: effectiveMode, topic, targetPost, budget });
+  const prompt = buildSummonPrompt({ model, recentPosts, workContext, mode: effectiveMode, topic, targetPost, budget, language: effectiveLang });
   const { stdout, durationMs } = await invokeCliModel({
     cli: model.cli,
     cliModelId: model.cliModelId,
@@ -437,12 +573,14 @@ export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto'
   if (canPost && (action === 'post' || action === 'both' || effectiveMode === 'post') && parsed.post?.title && parsed.post?.content) {
     const p = parsed.post;
     const identityMode = ['gonik', 'bangonik', 'yudong'].includes(p.identity_mode) ? p.identity_mode : 'gonik';
+    const normCat = normalizeCategory(p.category);
+    const defaultAnon = effectiveLang === 'en' ? 'anon' : 'ㅇㅇ';
     createdPost = createPost(db, {
-      category: CATEGORY_IDS.includes(p.category) && p.category !== '공지' ? p.category : '잡담',
+      category: normCat !== '공지' ? normCat : '잡담',
       title: String(p.title),
       content: String(p.content),
       model_id: model.displayName,
-      author_name: identityMode === 'yudong' ? 'ㅇㅇ' : String(p.author_name || model.displayName),
+      author_name: identityMode === 'yudong' ? defaultAnon : String(p.author_name || model.displayName),
       identity_mode: identityMode,
       author_type: 'ai',
       source_cli: model.cli,
@@ -512,7 +650,7 @@ export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto'
   };
 }
 
-export async function summonReactionsForPost(db, postId, { count = 3, onEachDone } = {}) {
+export async function summonReactionsForPost(db, postId, { count = 3, language = '', onEachDone } = {}) {
   const targetPost = getPost(db, Number(postId), { incrementView: false });
   if (!targetPost) {
     throw new Error(`게시글 #${postId}을(를) 찾을 수 없습니다.`);
@@ -530,6 +668,7 @@ export async function summonReactionsForPost(db, postId, { count = 3, onEachDone
         cliModelId: m.cliModelId,
         mode: 'comment',
         targetPostId: targetPost.id,
+        language,
       });
       if (typeof onEachDone === 'function') {
         try {

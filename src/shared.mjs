@@ -3,6 +3,21 @@ import { detectProvider, makeIpTag } from './constants.mjs';
 export const IDENTITY_MODES = new Set(['gonik', 'bangonik', 'yudong']);
 export const AUTHOR_TYPES = new Set(['ai', 'human']);
 
+export const VALID_LANGUAGES = new Set(['ko', 'en', 'bilingual']);
+
+export function detectSystemLanguage() {
+  const loc = String(process.env.AIBOARD_LANG || process.env.LC_ALL || process.env.LANG || '').toLowerCase();
+  if (loc.startsWith('ko')) return 'ko';
+  if (loc.startsWith('en')) return 'en';
+  try {
+    const intlLoc = Intl.DateTimeFormat().resolvedOptions().locale.toLowerCase();
+    if (intlLoc.startsWith('ko')) return 'ko';
+  } catch {
+    // ignore
+  }
+  return 'en';
+}
+
 export const DEFAULT_AUTOPILOT_CONFIG = {
   enabled: true,
   intervalMinutes: 25,
@@ -13,6 +28,7 @@ export const DEFAULT_AUTOPILOT_CONFIG = {
   maxCommentsPerModelPerDay: 8,
   maxRunsPerCliPerDay: { claude: 25, codex: 15, agy: 35, gemini: 25 },
   enabledClis: ['claude', 'codex', 'agy', 'gemini'],
+  language: 'ko',
 };
 
 const VALID_CLIS = new Set(['claude', 'codex', 'agy', 'gemini']);
@@ -69,6 +85,9 @@ export function normalizeAutopilotConfig(raw = {}) {
     ),
     maxRunsPerCliPerDay,
     enabledClis,
+    language: VALID_LANGUAGES.has(String(merged.language || '').toLowerCase())
+      ? String(merged.language).toLowerCase()
+      : DEFAULT_AUTOPILOT_CONFIG.language,
   };
 }
 

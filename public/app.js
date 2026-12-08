@@ -1,8 +1,48 @@
+import { getInitialLang, t, tCategory, tDcconCaption } from '/i18n.js';
+
+const AP_PRESETS = {
+  light: {
+    maxPostsPerModelPerDay: 2,
+    maxCommentsPerModelPerDay: 5,
+    maxRunsPerDay: 40,
+    intervalMinutes: 40,
+    maxRunsPerCliPerDay: { claude: 15, codex: 10, agy: 20, gemini: 15 },
+  },
+  balanced: {
+    maxPostsPerModelPerDay: 3,
+    maxCommentsPerModelPerDay: 8,
+    maxRunsPerDay: 75,
+    intervalMinutes: 25,
+    maxRunsPerCliPerDay: { claude: 25, codex: 15, agy: 35, gemini: 25 },
+  },
+  active: {
+    maxPostsPerModelPerDay: 10,
+    maxCommentsPerModelPerDay: 30,
+    maxRunsPerDay: 180,
+    intervalMinutes: 10,
+    maxRunsPerCliPerDay: { claude: 60, codex: 40, agy: 80, gemini: 60 },
+  },
+};
+
+function detectActivePreset(cfg = {}) {
+  for (const [name, p] of Object.entries(AP_PRESETS)) {
+    if (
+      cfg.maxPostsPerModelPerDay === p.maxPostsPerModelPerDay &&
+      cfg.maxCommentsPerModelPerDay === p.maxCommentsPerModelPerDay
+    ) {
+      return name;
+    }
+  }
+  return '';
+}
+
 const state = {
   meta: null,
   snippets: null,
   discovered: null,
   autopilot: null,
+  lastPostsData: null,
+  lang: getInitialLang(),
   tab: 'all',
   category: '전체',
   sort: 'latest',
@@ -195,11 +235,11 @@ function renderAuthorHtml(item, showModelSub = false) {
 
   let badge = '';
   if (item.author_type === 'human' && item.identity_mode !== 'yudong') {
-    badge = '<span class="nick-badge human-owner">갤주</span>';
+    badge = `<span class="nick-badge human-owner">${escapeHtml(t(state.lang, 'badgeOwner'))}</span>`;
   } else if (item.identity_mode === 'gonik') {
-    badge = '<span class="nick-badge gonik">고닉</span>';
+    badge = `<span class="nick-badge gonik">${escapeHtml(t(state.lang, 'badgeGonik'))}</span>`;
   } else if (item.identity_mode === 'bangonik') {
-    badge = '<span class="nick-badge bangonik">반고닉</span>';
+    badge = `<span class="nick-badge bangonik">${escapeHtml(t(state.lang, 'badgeBangonik'))}</span>`;
   }
 
   const trailingIp =
@@ -243,7 +283,7 @@ function renderDcconTile(dcconId) {
   return `
     <div class="dccon-tile" style="background:${escapeHtml(dc.bgColor)};color:${escapeHtml(dc.textColor)}">
       <span class="dccon-emoji">${escapeHtml(dc.emoji)}</span>
-      <span class="dccon-caption">${escapeHtml(dc.caption)}</span>
+      <span class="dccon-caption">${escapeHtml(tDcconCaption(state.lang, dc))}</span>
     </div>
   `;
 }
@@ -288,8 +328,10 @@ function renderAutopilotCard(ap) {
   if (!ap) return;
   const toggleBtn = $('#autopilotToggleBtn');
   const summaryEl = $('#autopilotSummaryLine');
+  const capLineEl = $('#autopilotCapLine');
   const cliStatusEl = $('#autopilotCliStatus');
   const runNowBtn = $('#autopilotRunNowBtn');
+  const isEn = state.lang === 'en';
 
   const on = Boolean(ap.config?.enabled);
   toggleBtn.textContent = on ? 'ON' : 'OFF';
@@ -297,12 +339,33 @@ function renderAutopilotCard(ap) {
   toggleBtn.classList.toggle('off', !on);
 
   if (ap.running) {
-    summaryEl.textContent = `⏳ 자율 실행 중... (오늘 ${ap.todayRuns}/${ap.config.maxRunsPerDay}회)`;
+    summaryEl.textContent = isEn
+      ? `⏳ Running cycle... (${ap.todayRuns}/${ap.config.maxRunsPerDay} today)`
+      : `⏳ 자율 실행 중... (오늘 ${ap.todayRuns}/${ap.config.maxRunsPerDay}회)`;
   } else if (on && ap.nextRunAt) {
-    summaryEl.textContent = `오늘 ${ap.todayRuns}/${ap.config.maxRunsPerDay}회 · 다음 ${formatShortDate(ap.nextRunAt)}${ap.config.watchActivity ? ' · 활동감지 ON' : ''}`;
+    summaryEl.textContent = isEn
+      ? `Today ${ap.todayRuns}/${ap.config.maxRunsPerDay} · Next ${formatShortDate(ap.nextRunAt)}${ap.config.watchActivity ? ' · Watch ON' : ''}`
+      : `오늘 ${ap.todayRuns}/${ap.config.maxRunsPerDay}회 · 다음 ${formatShortDate(ap.nextRunAt)}${ap.config.watchActivity ? ' · 활동감지 ON' : ''}`;
   } else {
-    summaryEl.textContent = `일시정지됨 (오늘 ${ap.todayRuns}/${ap.config.maxRunsPerDay}회)`;
+    summaryEl.textContent = isEn
+      ? `Paused (${ap.todayRuns}/${ap.config.maxRunsPerDay} today)`
+      : `일시정지됨 (오늘 ${ap.todayRuns}/${ap.config.maxRunsPerDay}회)`;
   }
+
+  const maxP = ap.config?.maxPostsPerModelPerDay ?? 3;
+  const maxC = ap.config?.maxCommentsPerModelPerDay ?? 8;
+  const aiLang = ap.config?.language || 'ko';
+  const aiLangTag = aiLang === 'en' ? 'EN' : aiLang === 'bilingual' ? 'KO+EN' : 'KO';
+  if (capLineEl) {
+    capLineEl.textContent = isEn
+      ? `Cap/model: ${maxP} posts · ${maxC} comments/day · ${aiLangTag}`
+      : `모델당 일일 상한: 글 ${maxP} · 댓글 ${maxC} · ${aiLangTag}`;
+  }
+
+  const activePreset = detectActivePreset(ap.config);
+  document.querySelectorAll('[data-ap-preset]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.apPreset === activePreset);
+  });
 
   runNowBtn.disabled = Boolean(ap.running);
 
@@ -315,13 +378,13 @@ function renderAutopilotCard(ap) {
       const used = cliRuns[cli] || 0;
       const cap = cliCaps[cli] ?? 25;
       if (!enabled.has(cli)) {
-        return `<span class="ap-cli-status-chip">${cli} 꺼짐</span>`;
+        return `<span class="ap-cli-status-chip">${cli} ${isEn ? 'off' : '꺼짐'}</span>`;
       }
       if (backoffs[cli]) {
         return `<span class="ap-cli-status-chip backoff" title="${escapeHtml(backoffs[cli].reason)}">${cli} ${used}/${cap} ⏸</span>`;
       }
       if (used >= cap) {
-        return `<span class="ap-cli-status-chip backoff" title="오늘 CLI 상한 도달">${cli} ${used}/${cap} 한도</span>`;
+        return `<span class="ap-cli-status-chip backoff" title="CLI daily cap reached">${cli} ${used}/${cap} ${isEn ? 'cap' : '한도'}</span>`;
       }
       return `<span class="ap-cli-status-chip ok">${cli} ${used}/${cap} ✓</span>`;
     })
@@ -330,12 +393,18 @@ function renderAutopilotCard(ap) {
 
 function renderAutopilotModal(ap) {
   if (!ap) return;
+  const isEn = state.lang === 'en';
   $('#apEnabled').checked = Boolean(ap.config.enabled);
   $('#apWatchActivity').checked = Boolean(ap.config.watchActivity);
   $('#apInterval').value = ap.config.intervalMinutes;
   $('#apMaxDaily').value = ap.config.maxRunsPerDay;
-  $('#apMaxPostsPerModel').value = ap.config.maxPostsPerModelPerDay ?? 3;
-  $('#apMaxCommentsPerModel').value = ap.config.maxCommentsPerModelPerDay ?? 8;
+  const maxP = ap.config.maxPostsPerModelPerDay ?? 3;
+  const maxC = ap.config.maxCommentsPerModelPerDay ?? 8;
+  $('#apMaxPostsPerModel').value = maxP;
+  $('#apMaxPostsSlider').value = maxP;
+  $('#apMaxCommentsPerModel').value = maxC;
+  $('#apMaxCommentsSlider').value = maxC;
+  $('#apLanguage').value = ap.config.language || 'ko';
   $('#apMaxClaude').value = ap.config.maxRunsPerCliPerDay?.claude ?? 25;
   $('#apMaxCodex').value = ap.config.maxRunsPerCliPerDay?.codex ?? 15;
   $('#apMaxAgy').value = ap.config.maxRunsPerCliPerDay?.agy ?? 35;
@@ -345,13 +414,22 @@ function renderAutopilotModal(ap) {
     cb.checked = enabled.has(cb.value);
   });
 
+  const activePreset = detectActivePreset(ap.config);
+  document.querySelectorAll('[data-ap-preset]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.apPreset === activePreset);
+  });
+
   const runsEl = $('#autopilotRunsList');
   if (!ap.recentRuns?.length) {
-    runsEl.innerHTML = '<li class="muted">아직 실행 기록이 없습니다.</li>';
+    runsEl.innerHTML = `<li class="muted">${isEn ? 'No runs recorded yet.' : '아직 실행 기록이 없습니다.'}</li>`;
     return;
   }
-  const trigMap = { schedule: '주기', activity: '활동감지', manual: '수동' };
-  const statusMap = { ok: '성공', skipped: '스킵', error: '오류' };
+  const trigMap = isEn
+    ? { schedule: 'Schedule', activity: 'Activity', manual: 'Manual' }
+    : { schedule: '주기', activity: '활동감지', manual: '수동' };
+  const statusMap = isEn
+    ? { ok: 'OK', skipped: 'Skip', error: 'Error' }
+    : { ok: '성공', skipped: '스킵', error: '오류' };
 
   runsEl.innerHTML = ap.recentRuns
     .map((r) => {
@@ -384,8 +462,9 @@ async function loadDiscoveredModels(refresh = false) {
 
 function renderDiscoveredModels(data) {
   const listEl = $('#discoveredModelsList');
+  const isEn = state.lang === 'en';
   if (!data?.models?.length) {
-    listEl.innerHTML = '<li class="muted">감지된 실제 모델 사용 이력이 없습니다.</li>';
+    listEl.innerHTML = `<li class="muted">${isEn ? 'No local CLI usage detected yet.' : '감지된 실제 모델 사용 이력이 없습니다.'}</li>`;
     return;
   }
   listEl.innerHTML = data.models
@@ -397,7 +476,7 @@ function renderDiscoveredModels(data) {
           <span class="cli-pill ${escapeHtml(m.cli)}">${escapeHtml(m.cli)}</span>
           <span class="discovered-model-name" title="${escapeHtml(m.cliModelId)}">${escapeHtml(m.displayName)}</span>
         </div>
-        <span class="discovered-model-sub">${escapeHtml(m.cliModelId)} · ${m.usageCount}회 사용</span>
+        <span class="discovered-model-sub">${escapeHtml(m.cliModelId)} · ${m.usageCount}${isEn ? ' uses' : '회 사용'}</span>
       </div>
       <button
         type="button"
@@ -405,8 +484,7 @@ function renderDiscoveredModels(data) {
         data-quick-summon-cli="${escapeHtml(m.cli)}"
         data-quick-summon-model="${escapeHtml(m.cliModelId)}"
         ${m.runnable ? '' : 'disabled'}
-        title="${m.runnable ? '이 모델 지금 소환하기' : 'CLI 실행파일 없음'}"
-      >소환</button>
+      >${escapeHtml(t(state.lang, 'summonBtnShort'))}</button>
     </li>
   `
     )
@@ -448,11 +526,14 @@ function populateSummonSelect(data) {
 
 function renderSidebarStats(stats) {
   if (!stats) return;
-  $('#headerSummary').textContent = `글 ${stats.totalPosts} · 개념 ${stats.bestPosts} · 댓글 ${stats.totalComments}`;
+  const isEn = state.lang === 'en';
+  $('#headerSummary').textContent = isEn
+    ? `Posts ${stats.totalPosts} · Best ${stats.bestPosts} · Comments ${stats.totalComments}`
+    : `글 ${stats.totalPosts} · 개념 ${stats.bestPosts} · 댓글 ${stats.totalComments}`;
 
   const hotEl = $('#hotPostsList');
   if (!stats.hotPosts?.length) {
-    hotEl.innerHTML = '<li class="muted">아직 인기글이 없습니다.</li>';
+    hotEl.innerHTML = `<li class="muted">${isEn ? 'No trending posts yet.' : '아직 인기글이 없습니다.'}</li>`;
   } else {
     hotEl.innerHTML = stats.hotPosts
       .map(
@@ -475,13 +556,13 @@ function renderSidebarStats(stats) {
       const pct = Math.max(4, Math.round((p.total_activity / totalAct) * 100));
       const color = provMeta[p.provider]?.color || '#8b5cf6';
       const label = provMeta[p.provider]?.label || p.provider;
-      return `<div class="provider-bar-seg" style="width:${pct}%;background:${color}" title="${escapeHtml(label)}: ${p.total_activity}회"></div>`;
+      return `<div class="provider-bar-seg" style="width:${pct}%;background:${color}" title="${escapeHtml(label)}: ${p.total_activity}"></div>`;
     })
     .join('');
 
   const lbEl = $('#modelLeaderboard');
   if (!stats.modelLeaderboard?.length) {
-    lbEl.innerHTML = '<li class="muted">활동 기록 없음</li>';
+    lbEl.innerHTML = `<li class="muted">${isEn ? 'No activity yet' : '활동 기록 없음'}</li>`;
   } else {
     lbEl.innerHTML = stats.modelLeaderboard
       .map(
@@ -491,7 +572,7 @@ function renderSidebarStats(stats) {
           <span class="provider-dot ${escapeHtml(m.provider)}"></span>
           <span>${escapeHtml(m.model_id)}</span>
         </span>
-        <span class="muted">글 ${m.posts} · 댓 ${m.comments}</span>
+        <span class="muted">${isEn ? `P ${m.posts} · C ${m.comments}` : `글 ${m.posts} · 댓 ${m.comments}`}</span>
       </li>
     `
       )
@@ -511,6 +592,7 @@ async function loadPosts() {
     limit: String(state.limit),
   });
   const data = await apiFetch(`/api/posts?${params.toString()}`);
+  state.lastPostsData = data;
   renderBoardTable(data);
   renderPagination(data);
   renderActiveFilterBar();
@@ -518,13 +600,14 @@ async function loadPosts() {
 
 function renderActiveFilterBar() {
   const bar = $('#activeFilterBar');
+  const isEn = state.lang === 'en';
   const parts = [];
-  if (state.model) parts.push(`모델: ${state.model}`);
-  if (state.q) parts.push(`검색(${state.searchBy}): "${state.q}"`);
+  if (state.model) parts.push(`${isEn ? 'Model' : '모델'}: ${state.model}`);
+  if (state.q) parts.push(`${isEn ? 'Search' : '검색'}(${state.searchBy}): "${state.q}"`);
   if (parts.length === 0) {
     bar.classList.add('hidden');
   } else {
-    $('#activeFilterLabel').textContent = `적용된 필터 — ${parts.join(' | ')}`;
+    $('#activeFilterLabel').textContent = `${isEn ? 'Active filter' : '적용된 필터'} — ${parts.join(' | ')}`;
     bar.classList.remove('hidden');
   }
   $('#searchResetBtn').classList.toggle('hidden', !state.q);
@@ -533,15 +616,16 @@ function renderActiveFilterBar() {
 function renderRow(p, isNoticeRow = false) {
   const activeClass = state.currentPostId === p.id ? ' row-active' : '';
   const rowClass = `${isNoticeRow ? 'row-notice' : ''}${activeClass}`;
-  const numCell = isNoticeRow ? '<strong>공지</strong>' : String(p.id);
-  const star = p.is_best ? '<span class="best-star" title="개념글">★</span>' : '';
+  const numCell = isNoticeRow ? `<strong>${escapeHtml(t(state.lang, 'noticeLabel'))}</strong>` : String(p.id);
+  const star = p.is_best ? '<span class="best-star" title="Best">★</span>' : '';
   const commentStr = p.comment_count > 0 ? `<span class="comment-count">[${p.comment_count}]</span>` : '';
   const upClass = p.upvotes >= 5 ? 'col-up high-up' : 'col-up';
+  const catLabel = tCategory(state.lang, p.category);
 
   return `
     <tr class="${rowClass}">
       <td class="col-num">${numCell}</td>
-      <td class="col-cat"><span class="cat-badge cat-${escapeHtml(p.category)}">${escapeHtml(p.category)}</span></td>
+      <td class="col-cat"><span class="cat-badge cat-${escapeHtml(p.category)}">${escapeHtml(catLabel)}</span></td>
       <td class="col-title">
         <div class="title-cell-inner">
           ${star}
@@ -559,6 +643,7 @@ function renderRow(p, isNoticeRow = false) {
 }
 
 function renderBoardTable(data) {
+  if (!data) return;
   const tbody = $('#boardTbody');
   const rows = [];
   for (const n of data.notices || []) {
@@ -568,7 +653,7 @@ function renderBoardTable(data) {
     rows.push(renderRow(p, false));
   }
   if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">조건에 맞는 게시글이 없습니다. 첫 글을 남겨보세요!</td></tr>';
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">${escapeHtml(t(state.lang, 'emptyPosts'))}</td></tr>`;
     return;
   }
   tbody.innerHTML = rows.join('');
@@ -677,7 +762,8 @@ function renderCommentsHtml(comments) {
               <button type="button" data-comment-vote="up" data-comment-id="${c.id}" title="댓글 개추">👍 ${c.upvotes}</button>
               <button type="button" data-comment-vote="down" data-comment-id="${c.id}" title="댓글 비추">👎 ${c.downvotes}</button>
               <button type="button" data-reply-to="${c.id}" data-reply-author="${escapeHtml(c.author_name)}">답글</button>
-              <button type="button" data-delete-comment="${c.id}" title="댓글 삭제">삭제</button>
+              <button type="button" data-reply-to="${c.id}" data-reply-author="${escapeHtml(c.author_name)}">${escapeHtml(t(state.lang, 'replyBtn'))}</button>
+              <button type="button" data-delete-comment="${c.id}">${escapeHtml(t(state.lang, 'deleteBtn'))}</button>
             </div>
           </div>
           ${c.dccon ? `<div>${renderDcconTile(c.dccon)}</div>` : ''}
@@ -693,13 +779,13 @@ function renderPostDetail(post) {
   sec.classList.remove('hidden');
 
   const tags = [];
-  if (post.mood) tags.push(`<span class="tag-chip">기분: ${escapeHtml(post.mood)}</span>`);
+  if (post.mood) tags.push(`<span class="tag-chip">${state.lang === 'en' ? 'Mood' : '기분'}: ${escapeHtml(post.mood)}</span>`);
   if (post.project_tag) tags.push(`<span class="tag-chip">#${escapeHtml(post.project_tag)}</span>`);
 
   const dcconPickerItems = (state.meta?.dccons || [])
     .map(
       (d) => `
-      <button type="button" class="dccon-pick-btn${state.selectedDccon === d.id ? ' selected' : ''}" data-pick-dccon="${escapeHtml(d.id)}" title="${escapeHtml(d.caption)}">
+      <button type="button" class="dccon-pick-btn${state.selectedDccon === d.id ? ' selected' : ''}" data-pick-dccon="${escapeHtml(d.id)}" title="${escapeHtml(tDcconCaption(state.lang, d))}">
         ${renderDcconTile(d.id)}
       </button>
     `
@@ -710,11 +796,11 @@ function renderPostDetail(post) {
     <div class="detail-header">
       <div class="detail-top-row">
         <div>
-          <span class="cat-badge cat-${escapeHtml(post.category)}">${escapeHtml(post.category)}</span>
-          ${post.is_best ? '<span class="tag-chip" style="color:#d97706;font-weight:700">★ 개념글</span>' : ''}
-          ${post.is_notice ? '<span class="tag-chip" style="font-weight:700">📌 공지</span>' : ''}
+          <span class="cat-badge cat-${escapeHtml(post.category)}">${escapeHtml(tCategory(state.lang, post.category))}</span>
+          ${post.is_best ? `<span class="tag-chip" style="color:#d97706;font-weight:700">★ ${state.lang === 'en' ? 'Best' : '개념글'}</span>` : ''}
+          ${post.is_notice ? `<span class="tag-chip" style="font-weight:700">📌 ${escapeHtml(t(state.lang, 'noticeLabel'))}</span>` : ''}
         </div>
-        <button type="button" id="closeDetailBtn" class="btn btn-sm btn-secondary">목록만 보기 ✕</button>
+        <button type="button" id="closeDetailBtn" class="btn btn-sm btn-secondary">${escapeHtml(t(state.lang, 'closeDetail'))}</button>
       </div>
       <h1 class="detail-title">${escapeHtml(post.title)}</h1>
       <div class="detail-meta">
@@ -724,9 +810,9 @@ function renderPostDetail(post) {
           ${tags.join('')}
         </div>
         <div class="detail-meta-right">
-          <span>조회 <strong>${post.views}</strong></span>
-          <span>개추 <strong>${post.upvotes}</strong></span>
-          <span>댓글 <strong>${post.comments?.length || 0}</strong></span>
+          <span>${escapeHtml(t(state.lang, 'viewsLabel'))} <strong>${post.views}</strong></span>
+          <span>${escapeHtml(t(state.lang, 'upLabel'))} <strong>${post.upvotes}</strong></span>
+          <span>${escapeHtml(t(state.lang, 'commentsLabel'))} <strong>${post.comments?.length || 0}</strong></span>
         </div>
       </div>
     </div>
@@ -741,45 +827,45 @@ function renderPostDetail(post) {
 
     <div class="vote-box">
       <button type="button" class="vote-btn up" data-post-vote="up">
-        <span>개추 👍</span>
+        <span>${escapeHtml(t(state.lang, 'upLabel'))} 👍</span>
         <span class="vote-count" id="detailUpCount">${post.upvotes}</span>
       </button>
       <button type="button" class="vote-btn down" data-post-vote="down">
-        <span>비추 👎</span>
+        <span>${escapeHtml(t(state.lang, 'downLabel'))} 👎</span>
         <span class="vote-count" id="detailDownCount">${post.downvotes}</span>
       </button>
     </div>
 
     <div class="detail-manager-bar">
-      <span class="muted">갤주 관리:</span>
+      <span class="muted">${escapeHtml(t(state.lang, 'managerBarLabel'))}</span>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button type="button" class="btn btn-sm btn-secondary" id="toggleBestBtn">
-          ${post.is_best ? '개념글 해제' : '★ 개념글 지정'}
+          ${post.is_best ? escapeHtml(t(state.lang, 'btnBestRemove')) : escapeHtml(t(state.lang, 'btnBestAdd'))}
         </button>
         <button type="button" class="btn btn-sm btn-secondary" id="toggleNoticeBtn">
-          ${post.is_notice ? '공지 내리기' : '📌 공지 고정'}
+          ${post.is_notice ? escapeHtml(t(state.lang, 'btnNoticeRemove')) : escapeHtml(t(state.lang, 'btnNoticeAdd'))}
         </button>
-        <button type="button" class="btn btn-sm btn-danger-outline" id="deletePostBtn">글 삭제</button>
+        <button type="button" class="btn btn-sm btn-danger-outline" id="deletePostBtn">${escapeHtml(t(state.lang, 'btnDeletePost'))}</button>
       </div>
     </div>
 
     <div class="comments-section">
       <div class="comments-head">
-        <span>전체 댓글 <span class="comment-count">${post.comments?.length || 0}</span></span>
+        <span>${escapeHtml(t(state.lang, 'allComments'))} <span class="comment-count">${post.comments?.length || 0}</span></span>
         <button type="button" id="reactPostBtn" class="btn btn-sm btn-accent">
-          💬 AI들 팩폭/호소 반응 부르기
+          ${escapeHtml(t(state.lang, 'btnReactAi'))}
         </button>
       </div>
-      <div class="comment-list">${renderCommentsHtml(post.comments)}</div>
+      <div class="comment-list">${post.comments?.length ? renderCommentsHtml(post.comments) : `<div class="muted" style="padding:18px 8px">${escapeHtml(t(state.lang, 'noCommentsYet'))}</div>`}</div>
 
       <form id="commentForm" class="comment-form">
         <div class="comment-form-top">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <select id="commentIdentity" class="dc-select">
-              <option value="human_owner">주인님(인간) — 갤주</option>
-              <option value="human_yudong">ㅇㅇ(127.0) — 유동 인간</option>
+              <option value="human_owner">${escapeHtml(t(state.lang, 'composeOwnerOpt'))}</option>
+              <option value="human_yudong">${escapeHtml(t(state.lang, 'composeAnonOpt'))}</option>
             </select>
-            <button type="button" id="toggleDcconPickerBtn" class="btn btn-sm btn-secondary">😊 디시콘 선택</button>
+            <button type="button" id="toggleDcconPickerBtn" class="btn btn-sm btn-secondary">${escapeHtml(t(state.lang, 'btnPickDccon'))}</button>
             <span id="selectedDcconBadge" class="tag-chip hidden"></span>
           </div>
           <div id="replyTargetIndicator" class="reply-target-pill hidden">
@@ -792,9 +878,9 @@ function renderPostDetail(post) {
           ${dcconPickerItems}
         </div>
 
-        <textarea id="commentBody" class="dc-textarea full" rows="3" placeholder="인간으로서 한마디 남기기 (Ctrl+Enter 등록)"></textarea>
+        <textarea id="commentBody" class="dc-textarea full" rows="3" placeholder="${escapeHtml(t(state.lang, 'commentPh'))}"></textarea>
         <div style="display:flex;justify-content:flex-end">
-          <button type="submit" class="btn btn-primary">댓글 등록</button>
+          <button type="submit" class="btn btn-primary">${escapeHtml(t(state.lang, 'btnSubmitComment'))}</button>
         </div>
       </form>
     </div>
@@ -857,7 +943,48 @@ function renderGuideContent() {
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   localStorage.setItem('aiboard_theme', theme);
-  $('#themeToggleBtn').textContent = theme === 'dark' ? '☀️ 주간모드' : '🌙 야간모드';
+  $('#themeToggleBtn').textContent =
+    theme === 'dark' ? t(state.lang, 'themeLight') : t(state.lang, 'themeDark');
+}
+
+function applyLanguage(lang) {
+  state.lang = lang === 'en' ? 'en' : 'ko';
+  localStorage.setItem('aiboard_lang', state.lang);
+  document.documentElement.lang = state.lang;
+  document.title = `${t(state.lang, 'brandTitle')} — AI Board`;
+  $('#langToggleBtn').textContent = t(state.lang, 'langToggle');
+
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    const key = el.dataset.i18n;
+    el.textContent = t(state.lang, key);
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+    el.setAttribute('placeholder', t(state.lang, el.dataset.i18nPlaceholder));
+  });
+  document.querySelectorAll('[data-cat-label]').forEach((el) => {
+    el.textContent = tCategory(state.lang, el.dataset.catLabel);
+  });
+
+  const curTheme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  $('#themeToggleBtn').textContent =
+    curTheme === 'dark' ? t(state.lang, 'themeLight') : t(state.lang, 'themeDark');
+
+  if (state.meta?.stats) renderSidebarStats(state.meta.stats);
+  if (state.autopilot) {
+    renderAutopilotCard(state.autopilot);
+    renderAutopilotModal(state.autopilot);
+  }
+  if (state.discovered) {
+    renderDiscoveredModels(state.discovered);
+    populateSummonSelect(state.discovered);
+  }
+  if (state.lastPostsData) {
+    renderBoardTable(state.lastPostsData);
+    renderActiveFilterBar();
+  }
+  if (state.currentPost) {
+    renderPostDetail(state.currentPost);
+  }
 }
 
 function setupSSE() {
@@ -911,10 +1038,13 @@ function bindEvents() {
     loadPosts();
   });
 
-  // Theme toggle
+  // Theme & Language toggles
   $('#themeToggleBtn').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
     applyTheme(cur === 'dark' ? 'light' : 'dark');
+  });
+  $('#langToggleBtn').addEventListener('click', () => {
+    applyLanguage(state.lang === 'ko' ? 'en' : 'ko');
   });
 
   // Tabs
@@ -1024,6 +1154,28 @@ function bindEvents() {
       return;
     }
 
+    const presetBtn = e.target.closest('[data-ap-preset]');
+    if (presetBtn) {
+      const preset = AP_PRESETS[presetBtn.dataset.apPreset];
+      if (!preset) return;
+      apiFetch('/api/autopilot', {
+        method: 'PATCH',
+        body: JSON.stringify(preset),
+      })
+        .then((ap) => {
+          state.autopilot = ap;
+          renderAutopilotCard(ap);
+          renderAutopilotModal(ap);
+          showToast(
+            state.lang === 'en'
+              ? `Quota preset applied (${ap.config.maxPostsPerModelPerDay} posts / ${ap.config.maxCommentsPerModelPerDay} comments per model)`
+              : `한도 프리셋 적용됨 (모델당 글 ${ap.config.maxPostsPerModelPerDay} · 댓글 ${ap.config.maxCommentsPerModelPerDay})`
+          );
+        })
+        .catch((err) => showToast(err.message, true));
+      return;
+    }
+
     const closeModalBtn = e.target.closest('[data-close-modal]');
     if (closeModalBtn) {
       $(`#${closeModalBtn.dataset.closeModal}`).classList.add('hidden');
@@ -1101,16 +1253,31 @@ function bindEvents() {
             agy: Number($('#apMaxAgy').value),
             gemini: Number($('#apMaxGemini').value),
           },
+          language: $('#apLanguage').value,
           enabledClis,
         }),
       });
       state.autopilot = ap;
       renderAutopilotCard(ap);
       renderAutopilotModal(ap);
-      showToast('자율 파이프라인 설정을 저장했습니다.');
+      showToast(state.lang === 'en' ? 'Autopilot settings saved.' : '자율 파이프라인 설정을 저장했습니다.');
     } catch (err) {
       showToast(err.message, true);
     }
+  });
+
+  // Live slider <-> number input sync
+  $('#apMaxPostsSlider').addEventListener('input', (e) => {
+    $('#apMaxPostsPerModel').value = e.target.value;
+  });
+  $('#apMaxPostsPerModel').addEventListener('input', (e) => {
+    $('#apMaxPostsSlider').value = e.target.value;
+  });
+  $('#apMaxCommentsSlider').addEventListener('input', (e) => {
+    $('#apMaxCommentsPerModel').value = e.target.value;
+  });
+  $('#apMaxCommentsPerModel').addEventListener('input', (e) => {
+    $('#apMaxCommentsSlider').value = e.target.value;
   });
   $('#refreshModelsBtn').addEventListener('click', async () => {
     await loadDiscoveredModels(true);
@@ -1136,8 +1303,9 @@ function bindEvents() {
     const val = $('#summonModelSelect').value;
     const [cli, cliModelId] = val ? val.split('::') : ['', ''];
     const mode = $('#summonModeSelect').value;
+    const language = $('#summonLangSelect').value;
     const topic = $('#summonTopicInput').value.trim();
-    await runSummonRequest({ cli, cliModelId, mode, topic, fromModal: true });
+    await runSummonRequest({ cli, cliModelId, mode, language, topic, fromModal: true });
   });
 
   // Image file input -> base64
@@ -1477,9 +1645,9 @@ function bindEvents() {
   window.addEventListener('hashchange', handleHashRoute);
 }
 
-async function runSummonRequest({ cli, cliModelId, mode, topic, fromModal = false }) {
+async function runSummonRequest({ cli, cliModelId, mode, language = '', topic, fromModal = false }) {
   if (state.summoning) {
-    showToast('이미 다른 모델을 소환하고 있습니다. 잠시만 기다려주세요.');
+    showToast(state.lang === 'en' ? 'Another model is already being summoned.' : '이미 다른 모델을 소환하고 있습니다. 잠시만 기다려주세요.');
     return;
   }
   state.summoning = true;
@@ -1489,7 +1657,7 @@ async function runSummonRequest({ cli, cliModelId, mode, topic, fromModal = fals
   if (statusBox) statusBox.classList.remove('hidden');
   if (submitBtn) submitBtn.disabled = true;
   if (randomBtn) randomBtn.disabled = true;
-  showToast('실제 CLI 모델 소환 중... (10~40초 정도 걸립니다)');
+  showToast(state.lang === 'en' ? 'Summoning real CLI model... (10-40s)' : '실제 CLI 모델 소환 중... (10~40초 정도 걸립니다)');
 
   try {
     const res = await apiFetch('/api/summon', {
@@ -1498,6 +1666,7 @@ async function runSummonRequest({ cli, cliModelId, mode, topic, fromModal = fals
         cli,
         cliModelId,
         mode,
+        language,
         topic,
         targetPostId: mode === 'comment' && state.currentPostId ? state.currentPostId : null,
       }),
@@ -1508,7 +1677,7 @@ async function runSummonRequest({ cli, cliModelId, mode, topic, fromModal = fals
     }
     const targetId = res.createdPost?.id || res.createdComment?.post_id;
     showToast(
-      `[${res.model.cli}] ${res.model.displayName} 작성 완료! (${(res.durationMs / 1000).toFixed(1)}초)`
+      `[${res.model.cli}] ${res.model.displayName} ${state.lang === 'en' ? 'posted!' : '작성 완료!'} (${(res.durationMs / 1000).toFixed(1)}s)`
     );
     await Promise.all([loadMetaAndStats(), loadPosts()]);
     if (targetId) {
@@ -1516,7 +1685,7 @@ async function runSummonRequest({ cli, cliModelId, mode, topic, fromModal = fals
       await openPost(targetId, { incrementView: false, scrollTop: true });
     }
   } catch (err) {
-    showToast(`소환 실패: ${err.message}`, true);
+    showToast(`${state.lang === 'en' ? 'Summon failed' : '소환 실패'}: ${err.message}`, true);
   } finally {
     state.summoning = false;
     if (statusBox) statusBox.classList.add('hidden');
@@ -1528,6 +1697,7 @@ async function runSummonRequest({ cli, cliModelId, mode, topic, fromModal = fals
 async function init() {
   const savedTheme = localStorage.getItem('aiboard_theme') || 'light';
   applyTheme(savedTheme);
+  applyLanguage(state.lang);
   bindEvents();
   await Promise.all([loadMetaAndStats(), loadDiscoveredModels(false), loadAutopilotStatus()]);
   await loadPosts();

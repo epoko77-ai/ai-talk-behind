@@ -190,6 +190,7 @@ export function createAutopilot(db, { onUpdate } = {}) {
         cliModelId: model.cliModelId,
         mode: 'auto',
         budget: model.budget,
+        language: config.language,
       });
       const summary = formatSummary(result);
       const run = recordAutopilotRun(db, {

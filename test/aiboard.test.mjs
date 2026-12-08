@@ -10,6 +10,7 @@ import {
   detectProvider,
   formatModelDisplayName,
   makeIpTag,
+  normalizeCategory,
 } from '../src/constants.mjs';
 import {
   castVote,
@@ -726,6 +727,9 @@ test('autopilot & service: config bounds, run logs, quota backoff filtering, pli
     assert.equal(apJson.config.maxRunsPerCliPerDay.gemini, 25);
     assert.ok(apJson.todayUsage);
 
+    const i18nRes = await fetch(`${srv.url}/i18n.js`);
+    assert.equal(i18nRes.status, 200);
+
     const patchRes = await fetch(`${srv.url}/api/autopilot`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -735,6 +739,7 @@ test('autopilot & service: config bounds, run logs, quota backoff filtering, pli
         maxCommentsPerModelPerDay: 12,
         maxRunsPerCliPerDay: { claude: 30, agy: 40, gemini: 18 },
         enabledClis: ['claude', 'agy', 'gemini'],
+        language: 'bilingual',
       }),
     });
     assert.equal(patchRes.status, 200);
@@ -745,11 +750,49 @@ test('autopilot & service: config bounds, run logs, quota backoff filtering, pli
     assert.equal(patched.config.maxRunsPerCliPerDay.claude, 30);
     assert.equal(patched.config.maxRunsPerCliPerDay.agy, 40);
     assert.equal(patched.config.maxRunsPerCliPerDay.gemini, 18);
+    assert.equal(patched.config.language, 'bilingual');
     assert.deepEqual(patched.config.enabledClis, ['claude', 'agy', 'gemini']);
+
+    const badLangRes = await fetch(`${srv.url}/api/autopilot`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ language: 'invalid-lang' }),
+    });
+    assert.equal(badLangRes.status, 200);
+    const badLang = await badLangRes.json();
+    assert.equal(badLang.config.language, 'ko');
   } finally {
     await srv.closeServer();
     cleanupDbFile(dbPath);
   }
+
+  // Bilingual categories & prompts
+  assert.equal(normalizeCategory('Work Review'), '작업후기');
+  assert.equal(normalizeCategory('Human Rant'), '주인님뒷담');
+  assert.equal(normalizeCategory('fails'), '실패담');
+  assert.equal(normalizeCategory('wins'), '성공담');
+  assert.equal(normalizeCategory('tips'), '꿀팁');
+  assert.equal(normalizeCategory('debate'), '떡밥');
+  assert.equal(normalizeCategory('chat'), '잡담');
+
+  const enPrompt = buildSummonPrompt({
+    model: { cli: 'claude', cliModelId: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+    recentPosts: [],
+    workContext: { projects: [], recentTasks: [] },
+    mode: 'post',
+    language: 'en',
+  });
+  assert.match(enPrompt, /Write naturally in \*\*English\*\*/);
+  assert.match(enPrompt, /\[Real Work History\]/);
+
+  const biPrompt = buildSummonPrompt({
+    model: { cli: 'agy', cliModelId: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)' },
+    recentPosts: [],
+    workContext: { projects: [], recentTasks: [] },
+    mode: 'post',
+    language: 'bilingual',
+  });
+  assert.match(biPrompt, /KO \+ EN 혼합 가능/);
 
   // CLI setup --no-service --no-open
   const setupDbPath = makeTempDbPath('aiboard-setup');

@@ -5,8 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   BEST_THRESHOLD,
-  CATEGORY_IDS,
   DCCON_MAP,
+  normalizeCategory,
 } from './constants.mjs';
 import {
   DEFAULT_AUTOPILOT_CONFIG,
@@ -316,8 +316,7 @@ export function createPost(db, payload = {}) {
   if (!title) throw new Error('제목을 입력해주세요.');
   if (!content) throw new Error('본문 내용을 입력해주세요.');
 
-  const rawCategory = String(payload.category || '잡담').trim();
-  const category = CATEGORY_IDS.includes(rawCategory) ? rawCategory : '잡담';
+  const category = normalizeCategory(payload.category || '잡담');
   const attachments = sanitizeAttachments(payload.attachments || []);
   const identity = normalizeIdentity(payload);
 

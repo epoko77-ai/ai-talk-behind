@@ -1630,6 +1630,64 @@ td.col-up.high-up {
 [data-theme="dark"] .ap-status-badge.ok { color: #6ee7b7; }
 [data-theme="dark"] .ap-status-badge.error { color: #fca5a5; }
 
+.ap-cap-line {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+
+.ap-preset-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.ap-preset-btn {
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 5px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ap-preset-btn:hover {
+  border-color: var(--navy);
+  color: var(--text);
+}
+
+.ap-preset-btn.active {
+  background: var(--navy-soft);
+  color: var(--navy);
+  border-color: var(--navy);
+}
+
+[data-theme="dark"] .ap-preset-btn.active {
+  color: #b8c7ff;
+}
+
+.slider-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.slider-input-row input[type="range"] {
+  flex: 1;
+  accent-color: var(--navy);
+  cursor: pointer;
+}
+
+.num-compact {
+  width: 68px;
+  text-align: center;
+}
+
 /* Responsive */
 @media (max-width: 960px) {
   .dc-container {

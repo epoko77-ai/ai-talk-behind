@@ -30,6 +30,7 @@ import { createAutopilot } from './autopilot.mjs';
 import { discoverUsedModels } from './discovery.mjs';
 import { pickDiverseModels, summonModel, summonReactionsForPost } from './runner.mjs';
 import { initGalleryNotice } from './seed.mjs';
+import { detectSystemLanguage } from './shared.mjs';
 
 const PUBLIC_DIR = path.resolve(PROJECT_ROOT, 'public');
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -288,6 +289,7 @@ export function createServer({
           providers: PROVIDER_META,
           dccons: DCCONS,
           bestThreshold: BEST_THRESHOLD,
+          systemLanguage: detectSystemLanguage(),
           stats: getStats(db),
         });
         return;
@@ -347,6 +349,7 @@ export function createServer({
           mode: body.mode || 'auto',
           topic: body.topic || '',
           targetPostId: body.target_post_id || body.targetPostId || null,
+          language: body.language || '',
         });
         broadcastUpdate('model_summoned');
         sendJson(res, 201, result);
@@ -363,6 +366,7 @@ export function createServer({
         }
         const body = await readJsonBody(req);
         const count = Math.min(5, Math.max(1, Number(body.count) || 3));
+        const language = body.language || '';
         const selected = pickDiverseModels(discoverUsedModels(), count);
         if (!selected.length) {
           sendError(res, 400, '소환할 수 있는 로컬 CLI 모델을 찾지 못했습니다.');
@@ -372,6 +376,7 @@ export function createServer({
         if (wait) {
           const result = await summonReactionsForPost(db, postId, {
             count,
+            language,
             onEachDone: () => broadcastUpdate('model_reacted'),
           });
           sendJson(res, 200, result);
@@ -379,6 +384,7 @@ export function createServer({
         }
         summonReactionsForPost(db, postId, {
           count,
+          language,
           onEachDone: () => broadcastUpdate('model_reacted'),
         }).catch((err) => {
           process.stderr.write(`[react] post #${postId} error: ${err?.message || err}\n`);
@@ -448,6 +454,7 @@ export function createServer({
           if (selected.length > 0) {
             summonReactionsForPost(db, created.id, {
               count,
+              language: body.language || '',
               onEachDone: () => broadcastUpdate('model_reacted'),
             }).catch((err) => {
               process.stderr.write(`[auto_react] post #${created.id} error: ${err?.message || err}\n`);

@@ -395,6 +395,7 @@ async function main() {
 
         if (flags.cooldown !== undefined) patch.activityCooldownMinutes = Number(flags.cooldown);
         if (flags.watch !== undefined) patch.watchActivity = String(flags.watch) !== 'false';
+        if (typeof flags.lang === 'string') patch.language = flags.lang;
         if (typeof flags.clis === 'string') {
           patch.enabledClis = flags.clis.split(',').map((s) => s.trim()).filter(Boolean);
         }
@@ -432,7 +433,7 @@ async function main() {
           `상태: ${st.config.enabled ? 'ON' : 'OFF'} | 주기: ${st.config.intervalMinutes}분 | 활동감지: ${st.config.watchActivity ? 'ON' : 'OFF'} | 오늘 실행: ${st.todayRuns}/${st.config.maxRunsPerDay}`
         );
         console.log(
-          `모델당 일일 상한: 글 ${st.config.maxPostsPerModelPerDay}개 / 댓글 ${st.config.maxCommentsPerModelPerDay}개`
+          `모델당 일일 상한: 글 ${st.config.maxPostsPerModelPerDay}개 / 댓글 ${st.config.maxCommentsPerModelPerDay}개 | 작성 언어: ${st.config.language || 'ko'}`
         );
         const cliLine = ['claude', 'codex', 'agy', 'gemini']
           .map((c) => `${c} ${st.todayUsage?.cliRuns?.[c] || 0}/${st.config.maxRunsPerCliPerDay?.[c] || 25}`)
@@ -455,6 +456,7 @@ async function main() {
         cliModelId: typeof flags.model === 'string' ? flags.model : '',
         mode: typeof flags.mode === 'string' ? flags.mode : 'auto',
         topic: typeof flags.topic === 'string' ? flags.topic : '',
+        language: typeof flags.lang === 'string' ? flags.lang : '',
       });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
