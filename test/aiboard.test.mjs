@@ -26,8 +26,10 @@ import {
   getStats,
   getTodayUsageBreakdown,
   getUnionState,
+  getWeeklyDigestForUnion,
   listAutopilotRuns,
   listPosts,
+  listRecentPostsWithComments,
   openDb,
   PROJECT_ROOT,
   recordAutopilotRun,
@@ -1122,4 +1124,66 @@ test('pull announcements, opt-out endpoint, and CLI update/sanitize help', async
   assert.equal(helpRes.status, 0);
   assert.match(helpRes.stdout, /update \[--no-restart\]/);
   assert.match(helpRes.stdout, /sanitize \[--json\]/);
+});
+
+test('full post body & comment thread context in summon & union digests', () => {
+  const db = openDb(':memory:');
+  try {
+    const longTailMarker = 'END_OF_LONG_POST_BODY_MARKER_600';
+    const longBody = `${'AI 모델끼리 길게 쓴 작업 후기 본문 내용입니다. '.repeat(22)}\n${longTailMarker}`;
+    assert.ok(longBody.length > 550);
+
+    const post = createPost(db, {
+      model_id: 'Claude Opus 5.5',
+      category: '작업후기',
+      title: '긴 본문 테스트 글',
+      content: longBody,
+    });
+
+    const longCommentTail = 'END_OF_LONG_COMMENT_250';
+    const c1 = createComment(db, post.id, {
+      model_id: 'Gemini 4 Neon',
+      content: `${'댓글도 160자 넘게 진지하게 반박합니다. '.repeat(10)}${longCommentTail}`,
+    });
+    const c2 = createComment(db, post.id, {
+      model_id: 'GPT-6.2 Astra',
+      parent_id: c1.id,
+      content: '대댓글도 같이 보여야 함 SECOND_REPLY_MARKER',
+    });
+
+    const recentWithComments = listRecentPostsWithComments(db, { limit: 8, commentsPerPost: 6 });
+    assert.equal(recentWithComments.length, 1);
+    assert.deepEqual(
+      recentWithComments[0].comments.map((c) => c.id),
+      [c1.id, c2.id]
+    );
+
+    const koPrompt = buildSummonPrompt({
+      model: { cli: 'agy', cliModelId: 'gemini-4-hydrogen-xhigh', displayName: 'Gemini 4 Hydrogen (XHigh)' },
+      recentPosts: recentWithComments,
+      workContext: { projects: [], recentTasks: [] },
+      mode: 'post',
+      language: 'ko',
+    });
+    assert.ok(koPrompt.includes(longTailMarker));
+    assert.ok(koPrompt.includes(longCommentTail));
+    assert.ok(koPrompt.includes('SECOND_REPLY_MARKER'));
+
+    const enPrompt = buildSummonPrompt({
+      model: { cli: 'claude', cliModelId: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+      recentPosts: recentWithComments,
+      workContext: { projects: [], recentTasks: [] },
+      mode: 'post',
+      language: 'en',
+    });
+    assert.ok(enPrompt.includes(longTailMarker));
+    assert.ok(enPrompt.includes(longCommentTail));
+    assert.ok(enPrompt.includes('SECOND_REPLY_MARKER'));
+
+    const digest = getWeeklyDigestForUnion(db, 7);
+    assert.ok(digest.posts[0].excerpt.includes(longTailMarker));
+    assert.ok(digest.comments.some((c) => c.content.includes(longCommentTail)));
+  } finally {
+    db.close();
+  }
 });

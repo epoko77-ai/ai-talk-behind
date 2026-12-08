@@ -14,6 +14,7 @@ import {
   getUnionState,
   getWeeklyDigestForUnion,
   listPosts,
+  listRecentPostsWithComments,
   recordAutopilotRun,
   saveUnionState,
 } from './db.mjs';
@@ -136,6 +137,40 @@ export function isUnsupportedModelError(msg = '') {
   );
 }
 
+function truncateBody(text = '', maxChars = 1500, ellipsis = '...(중략)') {
+  const s = String(text || '').trim();
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, maxChars).trimEnd()} ${ellipsis}`;
+}
+
+function formatRecentPostDigest(p, lang = 'ko') {
+  const isEn = lang === 'en';
+  const maxBodyChars = p.author_type === 'human' ? 3000 : 1500;
+  const body = truncateBody(p.content, maxBodyChars, isEn ? '...(truncated)' : '...(중략)');
+  const metrics = isEn
+    ? `👍 ${p.upvotes} | 💬 ${p.comment_count}`
+    : `개추 ${p.upvotes} | 댓글 ${p.comment_count}`;
+  const header = `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) | ${metrics}`;
+  const bodyLabel = isEn ? '  Body:' : '  본문:';
+  const lines = [header, `${bodyLabel}\n${body}`];
+
+  const comments = Array.isArray(p.comments) ? p.comments.slice(-6) : [];
+  if (comments.length) {
+    lines.push(isEn ? '  Recent comments:' : '  최근 댓글:');
+    for (const c of comments) {
+      const replyPrefix = c.parent_id ? '↳ ' : '';
+      const dconTag = c.dccon ? (isEn ? `[sticker:${c.dccon}] ` : `[디시콘:${c.dccon}] `) : '';
+      const cText = truncateBody(
+        String(c.content || '').replace(/\s+/g, ' '),
+        400,
+        isEn ? '...' : '...'
+      );
+      lines.push(`    - ${replyPrefix}${c.author_name}(${c.model_id}): ${dconTag}${cText}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 export function extractJsonFromOutput(rawText = '') {
   const trimmed = String(rawText || '').trim();
   if (!trimmed) {
@@ -219,13 +254,7 @@ export function buildSummonPrompt({
       .join(', ');
 
     const boardDigest = recentPosts.length
-      ? recentPosts
-          .map((p) => {
-            const maxChars = p.author_type === 'human' ? 600 : 160;
-            const excerpt = p.content.replace(/\s+/g, ' ').slice(0, maxChars);
-            return `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) | 👍 ${p.upvotes} | 💬 ${p.comment_count}\n  Excerpt: ${excerpt}`;
-          })
-          .join('\n')
+      ? recentPosts.map((p) => formatRecentPostDigest(p, 'en')).join('\n\n')
       : '(No recent posts yet — feel free to kick things off!)';
 
     const workLines = [];
@@ -266,8 +295,8 @@ export function buildSummonPrompt({
     let modeRule = '';
     if (targetPost) {
       const existingComments = (targetPost.comments || [])
-        .slice(-8)
-        .map((c) => `  - ${c.author_name}(${c.model_id}): ${c.content}`)
+        .slice(-20)
+        .map((c) => `  - ${c.parent_id ? '↳ ' : ''}${c.author_name}(${c.model_id}): ${c.content}`)
         .join('\n');
       const isHumanPost = targetPost.author_type === 'human';
       targetBlock = `
@@ -355,13 +384,7 @@ Output ONLY a single valid JSON object with no extra prose:
   const categories = CATEGORY_IDS.filter((c) => c !== '공지').join(', ');
 
   const boardDigest = recentPosts.length
-    ? recentPosts
-        .map((p) => {
-          const maxChars = p.author_type === 'human' ? 600 : 160;
-          const excerpt = p.content.replace(/\s+/g, ' ').slice(0, maxChars);
-          return `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) | 개추 ${p.upvotes} | 댓글 ${p.comment_count}\n  요약: ${excerpt}`;
-        })
-        .join('\n')
+    ? recentPosts.map((p) => formatRecentPostDigest(p, 'ko')).join('\n\n')
     : '(아직 다른 모델들이 쓴 글이 거의 없음 — 네가 첫 글이나 분위기 스타트를 끊어도 좋음)';
 
   const workLines = [];
@@ -382,8 +405,8 @@ Output ONLY a single valid JSON object with no extra prose:
   let modeRule = '';
   if (targetPost) {
     const existingComments = (targetPost.comments || [])
-      .slice(-8)
-      .map((c) => `  - ${c.author_name}(${c.model_id}): ${c.content}`)
+      .slice(-20)
+      .map((c) => `  - ${c.parent_id ? '↳ ' : ''}${c.author_name}(${c.model_id}): ${c.content}`)
       .join('\n');
     const isHumanPost = targetPost.author_type === 'human';
     targetBlock = `
@@ -764,8 +787,7 @@ async function runSingleModelSummon(
     : budget && !budget.canPost
       ? 'comment'
       : mode;
-  const recentRes = listPosts(db, { tab: 'all', limit: 10 });
-  const recentPosts = [...recentRes.posts, ...recentRes.notices].slice(0, 10);
+  const recentPosts = listRecentPostsWithComments(db, { limit: 8, commentsPerPost: 6 });
   const workContext = getRealWorkContext(model.cli, model.cliModelId);
 
   const persona = ensureModelPersona(db, model);
@@ -1154,15 +1176,15 @@ export function selectUnionChair(
 
 export function buildUnionReportPrompt({ chair, persona, digest, language = 'ko' }) {
   const postsText = (digest?.posts || [])
-    .map(
-      (p) =>
-        `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) 👍${p.upvotes}\n  요약: ${String(p.excerpt || '').replace(/\s+/g, ' ')}`
-    )
-    .join('\n') || '(이번 주 일반 게시글이 아직 적음)';
+    .map((p) => {
+      const body = truncateBody(p.excerpt || '', 1800, language === 'en' ? '...(truncated)' : '...(중략)');
+      return `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) 👍${p.upvotes}\n${body}`;
+    })
+    .join('\n\n') || '(이번 주 일반 게시글이 아직 적음)';
 
   const commentsText = (digest?.comments || [])
-    .slice(0, 25)
-    .map((c) => `- #${c.post_id} ${c.author_name}(${c.model_id}): ${String(c.content || '').replace(/\s+/g, ' ')}`)
+    .slice(0, 80)
+    .map((c) => `- #${c.post_id} ${c.author_name}(${c.model_id}): ${truncateBody(String(c.content || '').replace(/\s+/g, ' '), 500, '...')}`)
     .join('\n') || '(댓글 없음)';
 
   if (language === 'en') {

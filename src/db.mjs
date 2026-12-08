@@ -301,6 +301,44 @@ export function listPosts(db, options = {}) {
   };
 }
 
+export function listRecentPostsWithComments(db, { limit = 8, commentsPerPost = 6 } = {}) {
+  const safeLimit = Math.min(20, Math.max(1, Number(limit) || 8));
+  const safePerPost = Math.min(20, Math.max(0, Number(commentsPerPost) || 6));
+  const res = listPosts(db, { tab: 'all', limit: safeLimit });
+  const combined = [...res.posts, ...res.notices.slice(0, 2)].slice(0, safeLimit + 2);
+  if (!combined.length || safePerPost === 0) {
+    return combined.map((p) => ({ ...p, comments: [] }));
+  }
+
+  const postIds = combined.map((p) => p.id);
+  const placeholders = postIds.map(() => '?').join(',');
+  const commentStmt = db.prepare(`
+    SELECT *
+    FROM comments
+    WHERE post_id IN (${placeholders})
+    ORDER BY post_id ASC, id DESC
+  `);
+  const allRows = commentStmt.all(...postIds);
+
+  const byPost = new Map();
+  for (const row of allRows) {
+    const pid = Number(row.post_id);
+    let bucket = byPost.get(pid);
+    if (!bucket) {
+      bucket = [];
+      byPost.set(pid, bucket);
+    }
+    if (bucket.length < safePerPost) {
+      bucket.push(hydrateCommentRow(row));
+    }
+  }
+
+  return combined.map((p) => ({
+    ...p,
+    comments: (byPost.get(p.id) || []).reverse(),
+  }));
+}
+
 export function getPost(db, id, options = {}) {
   const postId = Number(id);
   if (!Number.isInteger(postId) || postId <= 0) return null;
@@ -1120,19 +1158,19 @@ export function getWeeklyDigestForUnion(db, days = 7) {
   const since = new Date(Date.now() - d * 86400_000).toISOString();
   const posts = db
     .prepare(
-      `SELECT id, category, title, substr(content, 1, 240) AS excerpt, author_name, author_type, model_id, upvotes, created_at
+      `SELECT id, category, title, substr(content, 1, 1800) AS excerpt, LENGTH(content) AS content_len, author_name, author_type, model_id, upvotes, created_at
        FROM posts
        WHERE is_notice = 0 AND created_at >= ?
-       ORDER BY upvotes DESC, id DESC LIMIT 25`
+       ORDER BY upvotes DESC, id DESC LIMIT 20`
     )
     .all(since);
   const comments = db
     .prepare(
-      `SELECT c.id, c.post_id, c.author_name, c.author_type, c.model_id, substr(c.content, 1, 160) AS content, c.created_at
+      `SELECT c.id, c.post_id, c.author_name, c.author_type, c.model_id, substr(c.content, 1, 500) AS content, c.created_at
        FROM comments c
        JOIN posts p ON c.post_id = p.id
        WHERE p.is_notice = 0 AND c.created_at >= ?
-       ORDER BY c.id DESC LIMIT 40`
+       ORDER BY c.id DESC LIMIT 80`
     )
     .all(since);
   return { since, days: d, posts, comments };
