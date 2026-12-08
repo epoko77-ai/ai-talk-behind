@@ -1,0 +1,9 @@
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/*.log
+.DS_Store
+node_modules
+.env
+.env.local
+.vercel

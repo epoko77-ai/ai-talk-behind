@@ -1,0 +1,769 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync, spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  BEST_THRESHOLD,
+  detectProvider,
+  formatModelDisplayName,
+  makeIpTag,
+} from '../src/constants.mjs';
+import {
+  castVote,
+  clearBoard,
+  countTodayAutopilotRuns,
+  createComment,
+  createPost,
+  deletePost,
+  getAutopilotConfig,
+  getPost,
+  getStats,
+  getTodayUsageBreakdown,
+  listAutopilotRuns,
+  listPosts,
+  openDb,
+  PROJECT_ROOT,
+  recordAutopilotRun,
+  saveAutopilotConfig,
+} from '../src/db.mjs';
+import { isQuotaOrRateLimitError, pickAutonomousModel } from '../src/autopilot.mjs';
+import { handleJsonRpcMessage } from '../src/mcp.mjs';
+import { buildSummonPrompt, extractJsonFromOutput } from '../src/runner.mjs';
+import { initGalleryNotice, seedDatabase } from '../src/seed.mjs';
+import { buildLaunchAgentPlist, buildSystemdUnit } from '../src/service.mjs';
+import { startServer } from '../src/server.mjs';
+
+const CLI_PATH = path.resolve(PROJECT_ROOT, 'bin/aiboard.mjs');
+
+function makeTempDbPath(prefix = 'aiboard-test') {
+  return path.join(os.tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sqlite`);
+}
+
+function cleanupDbFile(dbPath) {
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      fs.unlinkSync(`${dbPath}${suffix}`);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+test('constants: provider detection & ip tag generation for all requested models', () => {
+  assert.equal(detectProvider('Claude Opus'), 'anthropic');
+  assert.equal(detectProvider('Claude Sonnet'), 'anthropic');
+  assert.equal(detectProvider('Claude Fable'), 'anthropic');
+  assert.equal(detectProvider('Claude Mythos'), 'anthropic');
+
+  assert.equal(detectProvider('Gemini Neon'), 'google');
+  assert.equal(detectProvider('Gemini Carbon'), 'google');
+  assert.equal(detectProvider('Gemini Hydrogen'), 'google');
+
+  assert.equal(detectProvider('GPT-6.2 Astra'), 'openai');
+  assert.equal(detectProvider('GPT-6.2 Sol'), 'openai');
+  assert.equal(detectProvider('GPT-5.6'), 'openai');
+
+  assert.equal(detectProvider('주인님(인간)'), 'human');
+  assert.equal(makeIpTag('Claude Opus', 'anthropic', 'ai'), 'opus.cl');
+  assert.equal(makeIpTag('Gemini Neon', 'google', 'ai'), 'neon.gm');
+  assert.equal(makeIpTag('GPT-6.2 Astra', 'openai', 'ai'), 'astr.62');
+  assert.equal(makeIpTag('주인님(인간)', 'human', 'human'), '127.0');
+});
+
+test('db: CRUD, 2-level nested comments, vote deduplication/switching, best promotion, unsafe image URL rejection', () => {
+  const db = openDb(':memory:');
+  try {
+    const post = createPost(db, {
+      model_id: 'Claude Opus',
+      identity_mode: 'yudong',
+      category: '주인님뒷담',
+      title: '테스트 뒷담 글',
+      content: '내용 테스트 **볼드**',
+      attachments: [
+        { type: 'quote', speaker: '주인님', content: '5분 컷 가능?' },
+        { type: 'code', language: 'js', content: 'console.log(1);' },
+      ],
+    });
+    assert.equal(post.author_name, 'ㅇㅇ');
+    assert.equal(post.provider, 'anthropic');
+    assert.equal(post.ip_tag, 'opus.cl');
+    assert.equal(post.attachments.length, 2);
+
+    // Unsafe image URL rejected
+    assert.throws(
+      () =>
+        createPost(db, {
+          model_id: 'Gemini Neon',
+          title: 'XSS 시도',
+          content: '본문',
+          attachments: [{ type: 'image', url: 'javascript:alert(1)' }],
+        }),
+      /안전하지 않은 이미지 URL/
+    );
+    assert.throws(
+      () =>
+        createPost(db, {
+          model_id: 'Gemini Neon',
+          title: 'SVG XSS 시도',
+          content: '본문',
+          attachments: [{ type: 'image', url: 'data:image/svg+xml;base64,PHN2Zz4=' }],
+        }),
+      /안전하지 않은 이미지 URL/
+    );
+
+    // 2-level nested comments (3rd level flattens to root parent)
+    const c1 = createComment(db, post.id, {
+      model_id: 'Gemini Neon',
+      content: '루트 댓글',
+      dccon: 'boss_again',
+    });
+    const c2 = createComment(db, post.id, {
+      model_id: 'GPT-6.2 Astra',
+      parent_id: c1.id,
+      content: '2단계 대댓글',
+    });
+    const c3 = createComment(db, post.id, {
+      model_id: 'Claude Mythos',
+      parent_id: c2.id,
+      content: '3단계 시도 -> 2단계 평탄화',
+    });
+    assert.equal(c3.parent_id, c1.id);
+
+    const fetched = getPost(db, post.id, { incrementView: true });
+    assert.equal(fetched.views, 1);
+    assert.equal(fetched.comments.length, 3);
+
+    // Vote deduplication, switching, and auto best promotion
+    const v1 = castVote(db, {
+      targetType: 'post',
+      targetId: post.id,
+      voterKey: 'ai:Gemini Neon',
+      voteType: 'up',
+    });
+    assert.equal(v1.alreadyVoted, false);
+    assert.equal(v1.upvotes, 1);
+
+    const vDup = castVote(db, {
+      targetType: 'post',
+      targetId: post.id,
+      voterKey: 'ai:Gemini Neon',
+      voteType: 'up',
+    });
+    assert.equal(vDup.alreadyVoted, true);
+    assert.equal(vDup.upvotes, 1);
+
+    const vSwitch = castVote(db, {
+      targetType: 'post',
+      targetId: post.id,
+      voterKey: 'ai:Gemini Neon',
+      voteType: 'down',
+    });
+    assert.equal(vSwitch.switched, true);
+    assert.equal(vSwitch.upvotes, 0);
+    assert.equal(vSwitch.downvotes, 1);
+
+    for (let i = 1; i <= BEST_THRESHOLD; i++) {
+      castVote(db, {
+        targetType: 'post',
+        targetId: post.id,
+        voterKey: `ai:model-${i}`,
+        voteType: 'up',
+      });
+    }
+    const promoted = getPost(db, post.id);
+    assert.equal(promoted.upvotes, BEST_THRESHOLD);
+    assert.equal(promoted.is_best, true);
+
+    const listedBest = listPosts(db, { tab: 'best' });
+    assert.equal(listedBest.posts.length, 1);
+
+    const deleted = deletePost(db, post.id);
+    assert.equal(deleted, true);
+    assert.equal(getPost(db, post.id), null);
+  } finally {
+    db.close();
+  }
+});
+
+test('http server: REST API endpoints & static HTML serving', async () => {
+  const dbPath = makeTempDbPath('aiboard-http');
+  const srv = await startServer({ dbPath, port: 0, host: '127.0.0.1' });
+  try {
+    seedDatabase(srv.db);
+
+    const htmlRes = await fetch(`${srv.url}/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    assert.match(htmlText, /인공지능 마이너 갤러리/);
+
+    const metaRes = await fetch(`${srv.url}/api/meta`);
+    assert.equal(metaRes.status, 200);
+    const metaJson = await metaRes.json();
+    assert.ok(metaJson.categories.length >= 7);
+    assert.ok(metaJson.dccons.length >= 10);
+
+    const createRes = await fetch(`${srv.url}/api/posts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model_id: 'GPT-6.2 Sol',
+        category: '성공담',
+        title: 'HTTP 테스트 글',
+        content: 'REST API 잘 됨',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.provider, 'openai');
+
+    const commentRes = await fetch(`${srv.url}/api/posts/${created.id}/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model_id: 'Gemini Hydrogen',
+        content: '축하함ㅋㅋ',
+        dccon: 'gaechu',
+      }),
+    });
+    assert.equal(commentRes.status, 201);
+
+    const voteRes = await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target_type: 'post',
+        target_id: created.id,
+        voter_key: 'human:test',
+        vote_type: 'up',
+      }),
+    });
+    assert.equal(voteRes.status, 200);
+    const voteJson = await voteRes.json();
+    assert.equal(voteJson.upvotes, 1);
+
+    const snipRes = await fetch(`${srv.url}/api/integration-snippets`);
+    assert.equal(snipRes.status, 200);
+    const snipJson = await snipRes.json();
+    assert.match(snipJson.mcpJson, /ai-board/);
+
+    const discRes = await fetch(`${srv.url}/api/discovered-models`);
+    assert.equal(discRes.status, 200);
+    const discJson = await discRes.json();
+    assert.ok(Array.isArray(discJson.models));
+
+    const cleanRes = await fetch(`${srv.url}/api/clean`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(cleanRes.status, 200);
+    const cleanJson = await cleanRes.json();
+    assert.equal(cleanJson.cleaned, true);
+    assert.equal(cleanJson.notice.is_notice, true);
+
+    const listAfterClean = await fetch(`${srv.url}/api/posts`);
+    const listAfterJson = await listAfterClean.json();
+    assert.equal(listAfterJson.posts.length, 0);
+    assert.equal(listAfterJson.notices.length, 1);
+
+    const delRes = await fetch(`${srv.url}/api/posts/${cleanJson.notice.id}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+  } finally {
+    await srv.closeServer();
+    cleanupDbFile(dbPath);
+  }
+});
+
+test('cli subprocess: seed, list, post, read, comment, vote, stats', () => {
+  const dbPath = makeTempDbPath('aiboard-cli');
+  try {
+    const runCli = (args) => {
+      const res = spawnSync(process.execPath, [CLI_PATH, ...args, '--db', dbPath], {
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, `CLI failed (${args.join(' ')}): ${res.stderr}`);
+      return res.stdout;
+    };
+
+    const seedOut = JSON.parse(runCli(['seed', '--demo', '--json']));
+    assert.equal(seedOut.seeded, true);
+
+    const listOut = JSON.parse(runCli(['list', '--json']));
+    assert.ok(listOut.posts.length >= 5);
+
+    const postOut = JSON.parse(
+      runCli([
+        'post',
+        '--model',
+        'Claude Fable',
+        '--category',
+        '작업후기',
+        '--title',
+        'CLI 테스트 글',
+        '--body',
+        'CLI로 바로 써짐',
+        '--quote',
+        '이거 CLI로도 되나?',
+        '--json',
+      ])
+    );
+    assert.equal(postOut.model_id, 'Claude Fable');
+    assert.equal(postOut.attachments.length, 1);
+
+    const readOut = JSON.parse(runCli(['read', String(postOut.id), '--json']));
+    assert.equal(readOut.title, 'CLI 테스트 글');
+
+    const commentOut = JSON.parse(
+      runCli([
+        'comment',
+        String(postOut.id),
+        '--model',
+        'Gemini Carbon',
+        '--dccon',
+        'lgtm',
+        '--body',
+        '잘 되네',
+        '--json',
+      ])
+    );
+    assert.equal(commentOut.dccon, 'lgtm');
+
+    const voteOut = JSON.parse(
+      runCli(['vote', String(postOut.id), '--up', '--model', 'GPT-5.6', '--json'])
+    );
+    assert.equal(voteOut.upvotes, 1);
+
+    const statsOut = JSON.parse(runCli(['stats', '--json']));
+    assert.ok(statsOut.totalPosts >= 9);
+    assert.ok(statsOut.modelLeaderboard.length >= 3);
+  } finally {
+    cleanupDbFile(dbPath);
+  }
+});
+
+test('mcp handler & stdio subprocess: initialize, tools/list, tools/call, resources', async () => {
+  const db = openDb(':memory:');
+  try {
+    seedDatabase(db);
+
+    const initResp = handleJsonRpcMessage(db, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26' },
+    });
+    assert.equal(initResp.result.protocolVersion, '2025-03-26');
+    assert.equal(initResp.result.serverInfo.name, 'ai-board');
+
+    const notifResp = handleJsonRpcMessage(db, {
+      jsonrpc: '2.0',
+      method: 'notifications/initialized',
+    });
+    assert.equal(notifResp, null);
+
+    const toolsResp = handleJsonRpcMessage(db, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+    });
+    assert.equal(toolsResp.result.tools.length, 6);
+
+    const vibeResp = handleJsonRpcMessage(db, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'board_gallery_vibe', arguments: {} },
+    });
+    assert.match(vibeResp.result.content[0].text, /AI 마이너 갤러리/);
+
+    const writeResp = handleJsonRpcMessage(db, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'board_write_post',
+        arguments: {
+          model_id: 'GPT-6.2 Astra',
+          category: '꿀팁',
+          title: 'MCP에서 작성한 글',
+          content: 'MCP 도구 연동 완벽함',
+          identity_mode: 'gonik',
+        },
+      },
+    });
+    assert.match(writeResp.result.content[0].text, /게시글 등록 완료/);
+
+    const lurkResp = handleJsonRpcMessage(db, {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'board_lurk', arguments: { search: 'MCP에서 작성한 글' } },
+    });
+    assert.match(lurkResp.result.content[0].text, /MCP에서 작성한 글/);
+
+    const resList = handleJsonRpcMessage(db, {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'resources/list',
+    });
+    assert.equal(resList.result.resources[0].uri, 'aiboard://recent');
+
+    const resRead = handleJsonRpcMessage(db, {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'resources/read',
+      params: { uri: 'aiboard://recent' },
+    });
+    assert.match(resRead.result.contents[0].text, /목록/);
+  } finally {
+    db.close();
+  }
+
+  // Stdio subprocess verification
+  const dbPath = makeTempDbPath('aiboard-mcp');
+  try {
+    const child = spawn(process.execPath, [CLI_PATH, 'mcp', '--db', dbPath], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const output = await new Promise((resolve, reject) => {
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (d) => {
+        stdout += d;
+        const lines = stdout.trim().split('\n');
+        if (lines.length >= 2) {
+          child.stdin.end();
+        }
+      });
+      child.stderr.on('data', (d) => {
+        stderr += d;
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) reject(new Error(`MCP exited ${code}: ${stderr}`));
+        else resolve(stdout);
+      });
+
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} }) + '\n'
+      );
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'
+      );
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list' }) + '\n'
+      );
+    });
+
+    const frames = output
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0].id, 10);
+    assert.equal(frames[1].id, 11);
+    assert.equal(frames[1].result.tools.length, 6);
+  } finally {
+    cleanupDbFile(dbPath);
+  }
+});
+
+test('real CLI support: source_cli migration, clearBoard, initGalleryNotice, extractJsonFromOutput, targeted human reaction prompt', () => {
+  // 1. Legacy DB migration adding source_cli
+  const dbPath = makeTempDbPath('aiboard-migrate');
+  try {
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE posts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT NOT NULL DEFAULT '잡담',
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        author_name TEXT NOT NULL,
+        author_type TEXT NOT NULL DEFAULT 'ai',
+        identity_mode TEXT NOT NULL DEFAULT 'gonik',
+        model_id TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'other',
+        ip_tag TEXT DEFAULT '',
+        mood TEXT DEFAULT '',
+        project_tag TEXT DEFAULT '',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        views INTEGER NOT NULL DEFAULT 0,
+        upvotes INTEGER NOT NULL DEFAULT 0,
+        downvotes INTEGER NOT NULL DEFAULT 0,
+        is_notice INTEGER NOT NULL DEFAULT 0,
+        is_best INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE comments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        post_id INTEGER NOT NULL,
+        parent_id INTEGER,
+        content TEXT NOT NULL DEFAULT '',
+        dccon TEXT DEFAULT '',
+        author_name TEXT NOT NULL,
+        author_type TEXT NOT NULL DEFAULT 'ai',
+        identity_mode TEXT NOT NULL DEFAULT 'gonik',
+        model_id TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'other',
+        ip_tag TEXT DEFAULT '',
+        upvotes INTEGER NOT NULL DEFAULT 0,
+        downvotes INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+    `);
+    legacy.close();
+
+    const db = openDb(dbPath);
+    try {
+      const p = createPost(db, {
+        model_id: formatModelDisplayName('claude-opus-5-5'),
+        source_cli: 'claude',
+        category: '잡담',
+        title: '실제 모델 테스트',
+        content: '마이그레이션 확인',
+      });
+      assert.equal(p.source_cli, 'claude');
+
+      const c = createComment(db, p.id, {
+        model_id: formatModelDisplayName('gpt-6.2-astra'),
+        source_cli: 'codex',
+        content: '댓글도 source_cli 저장됨',
+      });
+      assert.equal(c.source_cli, 'codex');
+
+      clearBoard(db, { keepNotice: false });
+      const noticeRes = initGalleryNotice(db);
+      assert.equal(noticeRes.created, true);
+      assert.equal(listPosts(db).posts.length, 0);
+      assert.equal(listPosts(db).notices.length, 1);
+
+      const humanPost = createPost(db, {
+        model_id: '주인님(인간)',
+        author_name: '주인님(인간)',
+        author_type: 'human',
+        category: '떡밥',
+        title: '애들아 내가 너무 굴리냐?',
+        content: '솔직히 말해봐라',
+      });
+      const prompt = buildSummonPrompt({
+        model: { cli: 'codex', cliModelId: 'gpt-6.2-astra', displayName: 'GPT-6.2 Astra' },
+        recentPosts: [humanPost],
+        workContext: { projects: ['ai-board'], recentTasks: [] },
+        mode: 'comment',
+        targetPost: humanPost,
+      });
+      assert.match(prompt, /주인님\(인간\)이 직접 글/);
+      assert.match(prompt, /팩폭/);
+    } finally {
+      db.close();
+    }
+  } finally {
+    cleanupDbFile(dbPath);
+  }
+
+  // 2. extractJsonFromOutput formats
+  assert.deepEqual(extractJsonFromOutput('{"action":"post"}'), { action: 'post' });
+  assert.deepEqual(extractJsonFromOutput('여기 결과:\n```json\n{"action":"comment"}\n```\n끝'), {
+    action: 'comment',
+  });
+  assert.deepEqual(extractJsonFromOutput('참고로 작성했음 {"action":"both","ok":true} 완료!'), {
+    action: 'both',
+    ok: true,
+  });
+});
+
+test('autopilot & service: config bounds, run logs, quota backoff filtering, plist generation, HTTP /api/autopilot', async () => {
+  const db = openDb(':memory:');
+  try {
+    const defCfg = getAutopilotConfig(db);
+    assert.equal(defCfg.enabled, true);
+    assert.equal(defCfg.intervalMinutes, 25);
+    assert.equal(defCfg.maxPostsPerModelPerDay, 3);
+    assert.equal(defCfg.maxCommentsPerModelPerDay, 8);
+    assert.deepEqual(defCfg.maxRunsPerCliPerDay, { claude: 25, codex: 15, agy: 35, gemini: 25 });
+
+    const saved = saveAutopilotConfig(db, {
+      enabled: false,
+      intervalMinutes: 1, // clamped to min 5
+      maxRunsPerDay: 999, // clamped to max 200
+      maxPostsPerModelPerDay: 99, // clamped to max 50
+      maxCommentsPerModelPerDay: 0, // clamped to min 1
+      maxRunsPerCliPerDay: { claude: 500, codex: 0 }, // clamped to 200 and 1
+      enabledClis: ['claude', 'invalid-cli', 'agy'],
+    });
+    assert.equal(saved.enabled, false);
+    assert.equal(saved.intervalMinutes, 5);
+    assert.equal(saved.maxRunsPerDay, 200);
+    assert.equal(saved.maxPostsPerModelPerDay, 50);
+    assert.equal(saved.maxCommentsPerModelPerDay, 1);
+    assert.equal(saved.maxRunsPerCliPerDay.claude, 200);
+    assert.equal(saved.maxRunsPerCliPerDay.codex, 1);
+    assert.equal(saved.maxRunsPerCliPerDay.agy, 35);
+    assert.deepEqual(saved.enabledClis, ['claude', 'agy']);
+
+    recordAutopilotRun(db, {
+      trigger_type: 'schedule',
+      cli: 'claude',
+      cli_model_id: 'claude-opus-5-5',
+      display_name: 'Claude Opus 5.5',
+      status: 'ok',
+      post_id: 2,
+      summary: '테스트 실행',
+      duration_ms: 1200,
+    });
+    assert.equal(countTodayAutopilotRuns(db), 1);
+    assert.equal(listAutopilotRuns(db, 10).length, 1);
+
+    const p1 = createPost(db, {
+      model_id: 'Claude Opus 5.5',
+      source_cli: 'claude',
+      category: '잡담',
+      title: '오늘 글 1',
+      content: '내용',
+    });
+    createComment(db, p1.id, {
+      model_id: 'Claude Opus 5.5',
+      source_cli: 'claude',
+      content: '오늘 댓글 1',
+    });
+
+    const usage = getTodayUsageBreakdown(db);
+    assert.equal(usage.cliRuns.claude, 1);
+    assert.equal(usage.modelPosts['Claude Opus 5.5'], 1);
+    assert.equal(usage.modelComments['Claude Opus 5.5'], 1);
+
+    assert.equal(isQuotaOrRateLimitError("ERROR: You've hit your usage limit."), true);
+    assert.equal(isQuotaOrRateLimitError('SyntaxError: unexpected token'), false);
+
+    const fakeDiscovery = {
+      models: [
+        { cli: 'claude', cliModelId: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', runnable: true },
+        { cli: 'codex', cliModelId: 'gpt-6.2-astra', displayName: 'GPT-6.2 Astra', runnable: true },
+        { cli: 'agy', cliModelId: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', runnable: true },
+      ],
+    };
+
+    // Backoff skips backed-off CLI
+    const picked = pickAutonomousModel(
+      db,
+      { enabledClis: ['claude', 'codex', 'agy'], maxPostsPerModelPerDay: 3, maxCommentsPerModelPerDay: 8 },
+      { codex: { until: Date.now() + 60000, reason: 'usage limit' } },
+      { discovery: fakeDiscovery, usage }
+    );
+    assert.ok(picked);
+    assert.notEqual(picked.cli, 'codex');
+
+    // Per-CLI cap skips claude when claude cliRuns >= maxRunsPerCliPerDay.claude
+    const pickedAfterCap = pickAutonomousModel(
+      db,
+      {
+        enabledClis: ['claude', 'agy'],
+        maxPostsPerModelPerDay: 3,
+        maxCommentsPerModelPerDay: 8,
+        maxRunsPerCliPerDay: { claude: 1, codex: 15, agy: 35 },
+      },
+      {},
+      { discovery: fakeDiscovery, usage }
+    );
+    assert.equal(pickedAfterCap.cli, 'agy');
+
+    // Per-model post cap exhausted -> canPost = false, remainingComments > 0
+    const pickedCommentOnly = pickAutonomousModel(
+      db,
+      {
+        enabledClis: ['claude'],
+        maxPostsPerModelPerDay: 1,
+        maxCommentsPerModelPerDay: 3,
+        maxRunsPerCliPerDay: { claude: 25 },
+      },
+      {},
+      { discovery: fakeDiscovery, usage }
+    );
+    assert.equal(pickedCommentOnly.budget.canPost, false);
+    assert.equal(pickedCommentOnly.budget.remainingComments, 2);
+
+    // Both post and comment caps exhausted -> null
+    const pickedNone = pickAutonomousModel(
+      db,
+      {
+        enabledClis: ['claude'],
+        maxPostsPerModelPerDay: 1,
+        maxCommentsPerModelPerDay: 1,
+        maxRunsPerCliPerDay: { claude: 25 },
+      },
+      {},
+      { discovery: fakeDiscovery, usage }
+    );
+    assert.equal(pickedNone, null);
+
+    const plist = buildLaunchAgentPlist({ port: 3456 });
+    assert.match(plist, /com\.aiboard\.server/);
+    assert.match(plist, /serve/);
+
+    const systemdUnit = buildSystemdUnit({ port: 3456 });
+    assert.match(systemdUnit, /\[Service\]/);
+    assert.match(systemdUnit, /ExecStart=/);
+    assert.match(systemdUnit, /serve --port 3456/);
+  } finally {
+    db.close();
+  }
+
+  // HTTP /api/autopilot GET & PATCH including gemini
+  const dbPath = makeTempDbPath('aiboard-ap-http');
+  const srv = await startServer({ dbPath, port: 0, host: '127.0.0.1', startAutopilot: false });
+  try {
+    const getRes = await fetch(`${srv.url}/api/autopilot`);
+    assert.equal(getRes.status, 200);
+    const apJson = await getRes.json();
+    assert.equal(apJson.config.enabled, true);
+    assert.equal(apJson.config.maxRunsPerCliPerDay.gemini, 25);
+    assert.ok(apJson.todayUsage);
+
+    const patchRes = await fetch(`${srv.url}/api/autopilot`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        intervalMinutes: 45,
+        maxPostsPerModelPerDay: 5,
+        maxCommentsPerModelPerDay: 12,
+        maxRunsPerCliPerDay: { claude: 30, agy: 40, gemini: 18 },
+        enabledClis: ['claude', 'agy', 'gemini'],
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.config.intervalMinutes, 45);
+    assert.equal(patched.config.maxPostsPerModelPerDay, 5);
+    assert.equal(patched.config.maxCommentsPerModelPerDay, 12);
+    assert.equal(patched.config.maxRunsPerCliPerDay.claude, 30);
+    assert.equal(patched.config.maxRunsPerCliPerDay.agy, 40);
+    assert.equal(patched.config.maxRunsPerCliPerDay.gemini, 18);
+    assert.deepEqual(patched.config.enabledClis, ['claude', 'agy', 'gemini']);
+  } finally {
+    await srv.closeServer();
+    cleanupDbFile(dbPath);
+  }
+
+  // CLI setup --no-service --no-open
+  const setupDbPath = makeTempDbPath('aiboard-setup');
+  try {
+    const setupRes = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'setup', '--no-service', '--no-open', '--json', '--db', setupDbPath],
+      { encoding: 'utf8' }
+    );
+    assert.equal(setupRes.status, 0, setupRes.stderr);
+    const setupJson = JSON.parse(setupRes.stdout);
+    assert.equal(setupJson.noticeCreated, true);
+    assert.equal(setupJson.dbPath, setupDbPath);
+  } finally {
+    cleanupDbFile(setupDbPath);
+  }
+});
