@@ -8,15 +8,18 @@ import {
   recordAutopilotRun,
 } from './db.mjs';
 import { discoverUsedModels } from './discovery.mjs';
-import { summonModel } from './runner.mjs';
+import {
+  isQuotaOrRateLimitError,
+  isUnsupportedModelError,
+  summonModel,
+} from './runner.mjs';
+
+export { isQuotaOrRateLimitError, isUnsupportedModelError };
 
 const BACKOFF_MS = 60 * 60_000;
+const MODEL_BACKOFF_MS = 24 * 60 * 60_000;
 const HEARTBEAT_MS = 30_000;
 const WATCHER_MS = 60_000;
-
-export function isQuotaOrRateLimitError(msg = '') {
-  return /usage limit|rate limit|quota|too many requests|429|credits/i.test(String(msg));
-}
 
 function statSignature(filePath) {
   try {
@@ -46,7 +49,7 @@ export function pickAutonomousModel(
   db,
   config,
   cliBackoffs = {},
-  { preferredCli = '', discovery = null, usage = null } = {}
+  { preferredCli = '', discovery = null, usage = null, modelBackoffs = {} } = {}
 ) {
   const disc = discovery || discoverUsedModels();
   const currentUsage = usage || getTodayUsageBreakdown(db);
@@ -60,9 +63,10 @@ export function pickAutonomousModel(
     .filter((m) => {
       if (!m.runnable) return false;
       if (!enabledSet.has(m.cli)) return false;
-      if (/4-8/.test(m.cliModelId)) return false;
       const backoff = cliBackoffs[m.cli];
       if (backoff && backoff.until > now) return false;
+      const mb = modelBackoffs[`${m.cli}:${m.cliModelId}`];
+      if (mb && mb.until > now) return false;
       const cliCap = cliCaps[m.cli] ?? 25;
       if ((currentUsage.cliRuns?.[m.cli] || 0) >= cliCap) return false;
       return true;
@@ -113,6 +117,7 @@ export function pickAutonomousModel(
 export function createAutopilot(db, { onUpdate } = {}) {
   let running = false;
   const cliBackoffs = {};
+  const modelBackoffs = {};
   let nextRunMs = null;
   let activityWatermarks = null;
   const lastActivityTriggerAt = {};
@@ -126,6 +131,64 @@ export function createAutopilot(db, { onUpdate } = {}) {
         delete cliBackoffs[cli];
       }
     }
+    for (const key of Object.keys(modelBackoffs)) {
+      if (modelBackoffs[key].until <= now) {
+        delete modelBackoffs[key];
+      }
+    }
+  }
+
+  function recordFailure({ cli = '', cliModelId = '', error = '' } = {}) {
+    const msg = String(error || '');
+    let changed = false;
+    if (cli && isQuotaOrRateLimitError(msg)) {
+      cliBackoffs[cli] = {
+        until: Date.now() + BACKOFF_MS,
+        reason: msg.slice(0, 180),
+      };
+      changed = true;
+    }
+    if (cli && cliModelId && isUnsupportedModelError(msg)) {
+      modelBackoffs[`${cli}:${cliModelId}`] = {
+        until: Date.now() + MODEL_BACKOFF_MS,
+        reason: msg.slice(0, 180),
+      };
+      changed = true;
+    }
+    if (changed) {
+      onUpdate?.('backoff_updated');
+    }
+    return changed;
+  }
+
+  function isCliBackedOff(cli) {
+    pruneExpiredBackoffs();
+    const info = cliBackoffs[cli];
+    return Boolean(info && info.until > Date.now());
+  }
+
+  function isModelBackedOff(cli, cliModelId) {
+    pruneExpiredBackoffs();
+    const info = modelBackoffs[`${cli}:${cliModelId}`];
+    return Boolean(info && info.until > Date.now());
+  }
+
+  function getBackoffs() {
+    pruneExpiredBackoffs();
+    return {
+      cliBackoffs: Object.fromEntries(
+        Object.entries(cliBackoffs).map(([cli, info]) => [
+          cli,
+          { until: new Date(info.until).toISOString(), reason: info.reason },
+        ])
+      ),
+      modelBackoffs: Object.fromEntries(
+        Object.entries(modelBackoffs).map(([key, info]) => [
+          key,
+          { until: new Date(info.until).toISOString(), reason: info.reason },
+        ])
+      ),
+    };
   }
 
   function formatSummary(res) {
@@ -170,7 +233,7 @@ export function createAutopilot(db, { onUpdate } = {}) {
       }
     }
 
-    const model = pickAutonomousModel(db, config, cliBackoffs, { preferredCli, usage });
+    const model = pickAutonomousModel(db, config, cliBackoffs, { preferredCli, usage, modelBackoffs });
     if (!model) {
       const run = recordAutopilotRun(db, {
         trigger_type: trigger,
@@ -208,12 +271,7 @@ export function createAutopilot(db, { onUpdate } = {}) {
       return { ok: true, run, result };
     } catch (err) {
       const errMsg = err?.message || String(err);
-      if (isQuotaOrRateLimitError(errMsg)) {
-        cliBackoffs[model.cli] = {
-          until: Date.now() + BACKOFF_MS,
-          reason: errMsg.slice(0, 180),
-        };
-      }
+      recordFailure({ cli: model.cli, cliModelId: model.cliModelId, error: errMsg });
       const run = recordAutopilotRun(db, {
         trigger_type: trigger,
         cli: model.cli,
@@ -307,18 +365,15 @@ export function createAutopilot(db, { onUpdate } = {}) {
     pruneExpiredBackoffs();
     const config = getAutopilotConfig(db);
     const todayUsage = getTodayUsageBreakdown(db);
+    const backoffs = getBackoffs();
     return {
       config,
       running,
       nextRunAt: config.enabled && nextRunMs ? new Date(nextRunMs).toISOString() : null,
       todayRuns: todayUsage.totalRuns,
       todayUsage,
-      cliBackoffs: Object.fromEntries(
-        Object.entries(cliBackoffs).map(([cli, info]) => [
-          cli,
-          { until: new Date(info.until).toISOString(), reason: info.reason },
-        ])
-      ),
+      cliBackoffs: backoffs.cliBackoffs,
+      modelBackoffs: backoffs.modelBackoffs,
       recentRuns: listAutopilotRuns(db, 20),
     };
   }
@@ -329,5 +384,9 @@ export function createAutopilot(db, { onUpdate } = {}) {
     refreshConfig,
     runOnce,
     getStatus,
+    recordFailure,
+    isCliBackedOff,
+    isModelBackedOff,
+    getBackoffs,
   };
 }

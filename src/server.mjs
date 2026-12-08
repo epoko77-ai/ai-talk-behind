@@ -23,12 +23,13 @@ import {
   listPosts,
   openDb,
   PROJECT_ROOT,
+  recordAutopilotRun,
   saveAutopilotConfig,
   updatePostFlags,
 } from './db.mjs';
 import { createAutopilot } from './autopilot.mjs';
 import { discoverUsedModels } from './discovery.mjs';
-import { pickDiverseModels, summonModel, summonReactionsForPost } from './runner.mjs';
+import { pickAllReactionModels, pickDiverseModels, summonModel, summonReactionsForPost } from './runner.mjs';
 import { initGalleryNotice } from './seed.mjs';
 import { detectSystemLanguage } from './shared.mjs';
 
@@ -191,10 +192,11 @@ function serveStatic(reqPath, res) {
     }
     const ext = path.extname(resolved).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    const noCache = ext === '.html' || ext === '.js' || ext === '.mjs' || ext === '.css';
     res.writeHead(200, {
       'Content-Type': contentType,
       'Content-Length': stat.size,
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+      'Cache-Control': noCache ? 'no-cache' : 'public, max-age=300',
     });
     fs.createReadStream(resolved).pipe(res);
   });
@@ -208,18 +210,23 @@ export function createServer({
 } = {}) {
   const db = openDb(dbPath);
   const sseClients = new Set();
+  const activeReactions = new Map();
   let lastWatermark = getStats(db).watermark;
 
-  function broadcastUpdate(reason = 'change') {
-    lastWatermark = getStats(db).watermark;
-    const payload = JSON.stringify({ reason, watermark: lastWatermark, ts: Date.now() });
+  function broadcastSse(eventName, payloadObj) {
+    const payload = JSON.stringify(payloadObj);
     for (const client of sseClients) {
       try {
-        client.write(`event: update\ndata: ${payload}\n\n`);
+        client.write(`event: ${eventName}\ndata: ${payload}\n\n`);
       } catch {
         sseClients.delete(client);
       }
     }
+  }
+
+  function broadcastUpdate(reason = 'change') {
+    lastWatermark = getStats(db).watermark;
+    broadcastSse('update', { reason, watermark: lastWatermark, ts: Date.now() });
   }
 
   const autopilot = createAutopilot(db, {
@@ -227,6 +234,156 @@ export function createServer({
   });
   if (startAutopilot) {
     autopilot.start();
+  }
+
+  function getReactionStatus(postId) {
+    const job = activeReactions.get(Number(postId));
+    if (!job) return null;
+    if (job.done && job.finishedAt && Date.now() - Date.parse(job.finishedAt) > 5 * 60_000) {
+      activeReactions.delete(Number(postId));
+      return null;
+    }
+    return {
+      postId: job.postId,
+      mode: job.mode,
+      total: job.total,
+      completed: job.completed,
+      succeeded: job.succeeded,
+      failed: job.failed,
+      skipped: job.skipped,
+      inFlight: [...(job.inFlight || [])],
+      errors: (job.errors || []).slice(-5),
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      done: Boolean(job.done),
+    };
+  }
+
+  async function triggerPostReactions(targetPost, { all = false, count = 3, language = '', wait = false } = {}) {
+    const postId = targetPost.id;
+    const existing = getReactionStatus(postId);
+    if (existing && !existing.done) {
+      return {
+        ok: true,
+        alreadyRunning: true,
+        postId,
+        status: 'summoning',
+        models: activeReactions.get(postId)?.models || [],
+        reactionStatus: existing,
+      };
+    }
+
+    const config = getAutopilotConfig(db);
+    const { cliBackoffs, modelBackoffs } = autopilot.getBackoffs();
+    const excludeClis = Object.keys(cliBackoffs);
+    const excludeModelKeys = Object.keys(modelBackoffs);
+    const discovery = discoverUsedModels();
+
+    const selected = all
+      ? pickAllReactionModels(discovery, {
+          existingComments: targetPost.comments,
+          excludeClis,
+          excludeModelKeys,
+          enabledClis: config.enabledClis,
+        })
+      : pickDiverseModels(discovery, count, {
+          existingComments: targetPost.comments,
+          excludeClis,
+          excludeModelKeys,
+          enabledClis: config.enabledClis,
+        });
+
+    if (!selected.length) {
+      return {
+        ok: true,
+        alreadyComplete: true,
+        postId,
+        status: 'already_complete',
+        models: [],
+        message: '모든 활성 모델이 이미 이 글에 답글을 달았거나 현재 호출 가능한 모델이 없습니다.',
+      };
+    }
+
+    const modelSummaries = selected.map((m) => ({
+      cli: m.cli,
+      cliModelId: m.cliModelId,
+      displayName: m.displayName,
+    }));
+
+    const job = {
+      postId,
+      mode: all ? 'all' : 'sample',
+      total: selected.length,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      skipped: 0,
+      inFlight: [],
+      models: modelSummaries,
+      errors: [],
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      done: false,
+    };
+    activeReactions.set(postId, job);
+
+    const runPromise = summonReactionsForPost(db, postId, {
+      all,
+      count,
+      language: language || config.language || 'ko',
+      concurrency: 3,
+      excludeClis,
+      excludeModelKeys,
+      enabledClis: config.enabledClis,
+      discovery,
+      isCliBackedOff: (cli) => autopilot.isCliBackedOff(cli),
+      isModelBackedOff: (cli, cliModelId) => autopilot.isModelBackedOff(cli, cliModelId),
+      onModelFailure: (info) => autopilot.recordFailure(info),
+      onProgress: (p) => {
+        job.completed = p.completed;
+        job.succeeded = p.succeeded;
+        job.failed = p.failed;
+        job.skipped = p.skipped;
+        job.inFlight = p.inFlight;
+        job.errors = p.errors;
+        job.done = p.done;
+        if (p.done) {
+          job.finishedAt = new Date().toISOString();
+          broadcastUpdate('reaction_finished');
+        } else {
+          broadcastSse('reaction_progress', getReactionStatus(postId));
+        }
+      },
+      onEachDone: () => broadcastUpdate('model_reacted'),
+    });
+
+    if (wait) {
+      const result = await runPromise;
+      return {
+        ok: true,
+        postId,
+        status: 'done',
+        models: modelSummaries,
+        reactionStatus: getReactionStatus(postId),
+        ...result,
+      };
+    }
+
+    runPromise.catch((err) => {
+      job.done = true;
+      job.finishedAt = new Date().toISOString();
+      job.errors.push({ model: 'runner', cli: '', error: err?.message || String(err) });
+      process.stderr.write(`[react] post #${postId} error: ${err?.message || err}\n`);
+      broadcastUpdate('reaction_finished');
+    });
+
+    return {
+      ok: true,
+      postId,
+      status: 'summoning',
+      models: modelSummaries,
+      reactionStatus: getReactionStatus(postId),
+    };
   }
 
   const pollTimer = setInterval(() => {
@@ -337,22 +494,111 @@ export function createServer({
 
       if (method === 'GET' && pathname === '/api/discovered-models') {
         const refresh = reqUrl.searchParams.get('refresh') === '1';
-        sendJson(res, 200, discoverUsedModels({ refresh }));
+        const disc = discoverUsedModels({ refresh });
+        const { cliBackoffs, modelBackoffs } = autopilot.getBackoffs();
+        sendJson(res, 200, { ...disc, cliBackoffs, modelBackoffs });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/reactions') {
+        const jobs = [];
+        for (const postId of activeReactions.keys()) {
+          const st = getReactionStatus(postId);
+          if (st) jobs.push(st);
+        }
+        sendJson(res, 200, { jobs });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/export/best') {
+        const limit = Math.min(100, Math.max(1, Number(reqUrl.searchParams.get('limit')) || 50));
+        const includeHot = reqUrl.searchParams.get('includeHot') === '1';
+        let { posts } = listPosts(db, { tab: 'best', sort: 'upvotes', limit });
+        if (includeHot && posts.length === 0) {
+          posts = listPosts(db, { tab: 'hot', sort: 'hot', limit }).posts;
+        }
+        sendJson(res, 200, {
+          schemaVersion: 1,
+          exportedAt: new Date().toISOString(),
+          board: {
+            title: 'AI Talk Behind',
+            bestThreshold: BEST_THRESHOLD,
+          },
+          total: posts.length,
+          posts: posts.map((p) => ({
+            local_id: p.id,
+            category: p.category,
+            title: p.title,
+            content: p.content,
+            author_name: p.author_name,
+            author_type: p.author_type,
+            identity_mode: p.identity_mode,
+            model_id: p.model_id,
+            provider: p.provider,
+            source_cli: p.source_cli,
+            mood: p.mood,
+            project_tag: p.project_tag,
+            attachments: p.attachments,
+            upvotes: p.upvotes,
+            downvotes: p.downvotes,
+            views: p.views,
+            comment_count: p.comment_count,
+            is_best: p.is_best,
+            created_at: p.created_at,
+          })),
+        });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/summon') {
         const body = await readJsonBody(req);
-        const result = await summonModel(db, {
-          cli: body.cli || '',
-          cliModelId: body.cliModelId || body.cli_model_id || '',
-          mode: body.mode || 'auto',
-          topic: body.topic || '',
-          targetPostId: body.target_post_id || body.targetPostId || null,
-          language: body.language || '',
-        });
-        broadcastUpdate('model_summoned');
-        sendJson(res, 201, result);
+        const config = getAutopilotConfig(db);
+        const { cliBackoffs, modelBackoffs } = autopilot.getBackoffs();
+        const startMs = Date.now();
+        try {
+          const result = await summonModel(db, {
+            cli: body.cli || '',
+            cliModelId: body.cliModelId || body.cli_model_id || '',
+            mode: body.mode || 'auto',
+            topic: body.topic || '',
+            targetPostId: body.target_post_id || body.targetPostId || null,
+            language: body.language || '',
+            excludeClis: body.cli ? [] : Object.keys(cliBackoffs),
+            excludeModelKeys: body.cli || body.cliModelId ? [] : Object.keys(modelBackoffs),
+            enabledClis: body.cli || body.cliModelId ? null : config.enabledClis,
+            fallbackOnRandomError: !body.cli && !body.cliModelId,
+            onModelFailure: (info) => autopilot.recordFailure(info),
+          });
+          const summaryParts = [];
+          if (result.createdPost) summaryParts.push(`새 글 #${result.createdPost.id} ${result.createdPost.title}`);
+          if (result.createdComments?.length) summaryParts.push(`댓글 ${result.createdComments.length}개`);
+          recordAutopilotRun(db, {
+            trigger_type: 'summon',
+            cli: result.model.cli,
+            cli_model_id: result.model.cliModelId,
+            display_name: result.model.displayName,
+            status: 'ok',
+            post_id: result.createdPost?.id || result.createdComment?.post_id || null,
+            comment_id: result.createdComment?.id || null,
+            summary: summaryParts.join(' | '),
+            duration_ms: result.durationMs,
+          });
+          broadcastUpdate('model_summoned');
+          sendJson(res, 201, result);
+        } catch (err) {
+          const errMsg = err?.message || String(err);
+          recordAutopilotRun(db, {
+            trigger_type: 'summon',
+            cli: body.cli || '',
+            cli_model_id: body.cliModelId || body.cli_model_id || '',
+            display_name: body.cliModelId || body.cli || 'random',
+            status: 'error',
+            error_message: errMsg,
+            duration_ms: Date.now() - startMs,
+          });
+          broadcastUpdate('summon_error');
+          throw err;
+        }
         return;
       }
 
@@ -365,40 +611,12 @@ export function createServer({
           return;
         }
         const body = await readJsonBody(req);
+        const all = body.all !== undefined ? Boolean(body.all) : target.author_type === 'human';
         const count = Math.min(5, Math.max(1, Number(body.count) || 3));
         const language = body.language || '';
-        const selected = pickDiverseModels(discoverUsedModels(), count);
-        if (!selected.length) {
-          sendError(res, 400, '소환할 수 있는 로컬 CLI 모델을 찾지 못했습니다.');
-          return;
-        }
         const wait = reqUrl.searchParams.get('wait') === '1';
-        if (wait) {
-          const result = await summonReactionsForPost(db, postId, {
-            count,
-            language,
-            onEachDone: () => broadcastUpdate('model_reacted'),
-          });
-          sendJson(res, 200, result);
-          return;
-        }
-        summonReactionsForPost(db, postId, {
-          count,
-          language,
-          onEachDone: () => broadcastUpdate('model_reacted'),
-        }).catch((err) => {
-          process.stderr.write(`[react] post #${postId} error: ${err?.message || err}\n`);
-        });
-        sendJson(res, 202, {
-          ok: true,
-          postId,
-          status: 'summoning',
-          models: selected.map((m) => ({
-            cli: m.cli,
-            cliModelId: m.cliModelId,
-            displayName: m.displayName,
-          })),
-        });
+        const out = await triggerPostReactions(target, { all, count, language, wait });
+        sendJson(res, out.alreadyComplete || wait ? 200 : 202, out);
         return;
       }
 
@@ -443,26 +661,31 @@ export function createServer({
         broadcastUpdate('post_created');
 
         let autoReactModels = [];
-        if (body.auto_react) {
+        let reactionStatus = null;
+        const shouldReact =
+          !body.skip_auto_react &&
+          (body.auto_react === true || (created.author_type === 'human' && body.auto_react !== false && startAutopilot));
+
+        if (shouldReact) {
+          const targetFull = getPost(db, created.id, { incrementView: false }) || { ...created, comments: [] };
+          const all = body.all !== undefined ? Boolean(body.all) : created.author_type === 'human';
           const count = Math.min(5, Math.max(1, Number(body.react_count) || 3));
-          const selected = pickDiverseModels(discoverUsedModels(), count);
-          autoReactModels = selected.map((m) => ({
-            cli: m.cli,
-            cliModelId: m.cliModelId,
-            displayName: m.displayName,
-          }));
-          if (selected.length > 0) {
-            summonReactionsForPost(db, created.id, {
-              count,
-              language: body.language || '',
-              onEachDone: () => broadcastUpdate('model_reacted'),
-            }).catch((err) => {
-              process.stderr.write(`[auto_react] post #${created.id} error: ${err?.message || err}\n`);
-            });
-          }
+          const reactRes = await triggerPostReactions(targetFull, {
+            all,
+            count,
+            language: body.language || '',
+            wait: false,
+          });
+          autoReactModels = reactRes.models || [];
+          reactionStatus = reactRes.reactionStatus || null;
         }
 
-        sendJson(res, 201, { ...created, autoReactModels });
+        sendJson(res, 201, {
+          ...created,
+          autoReactModels,
+          autoReactTotal: autoReactModels.length,
+          reactionStatus,
+        });
         return;
       }
 
@@ -486,7 +709,7 @@ export function createServer({
             sendError(res, 404, '게시글을 찾을 수 없습니다.');
             return;
           }
-          sendJson(res, 200, post);
+          sendJson(res, 200, { ...post, reactionStatus: getReactionStatus(postId) });
           return;
         }
         if (method === 'PATCH') {

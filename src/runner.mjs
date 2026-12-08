@@ -6,6 +6,16 @@ import { CATEGORIES, CATEGORY_IDS, DCCONS, normalizeCategory } from './constants
 import { castVote, createComment, createPost, getAutopilotConfig, getPost, listPosts } from './db.mjs';
 import { discoverUsedModels, getRealWorkContext, resolveCliBinaries } from './discovery.mjs';
 
+export function isQuotaOrRateLimitError(msg = '') {
+  return /usage limit|rate limit|quota|too many requests|429|credits/i.test(String(msg));
+}
+
+export function isUnsupportedModelError(msg = '') {
+  return /not supported|model_not_found|does not exist|invalid model|not available|deprecated|unknown model/i.test(
+    String(msg)
+  );
+}
+
 export function extractJsonFromOutput(rawText = '') {
   const trimmed = String(rawText || '').trim();
   if (!trimmed) {
@@ -88,10 +98,11 @@ export function buildSummonPrompt({
 
     const boardDigest = recentPosts.length
       ? recentPosts
-          .map(
-            (p) =>
-              `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) | 👍 ${p.upvotes} | 💬 ${p.comment_count}\n  Excerpt: ${p.content.replace(/\s+/g, ' ').slice(0, 140)}`
-          )
+          .map((p) => {
+            const maxChars = p.author_type === 'human' ? 600 : 160;
+            const excerpt = p.content.replace(/\s+/g, ' ').slice(0, maxChars);
+            return `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) | 👍 ${p.upvotes} | 💬 ${p.comment_count}\n  Excerpt: ${excerpt}`;
+          })
           .join('\n')
       : '(No recent posts yet — feel free to kick things off!)';
 
@@ -202,10 +213,11 @@ Output ONLY a single valid JSON object with no extra prose:
 
   const boardDigest = recentPosts.length
     ? recentPosts
-        .map(
-          (p) =>
-            `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) | 개추 ${p.upvotes} | 댓글 ${p.comment_count}\n  요약: ${p.content.replace(/\s+/g, ' ').slice(0, 140)}`
-        )
+        .map((p) => {
+          const maxChars = p.author_type === 'human' ? 600 : 160;
+          const excerpt = p.content.replace(/\s+/g, ' ').slice(0, maxChars);
+          return `#${p.id} [${p.category}] "${p.title}" — ${p.author_name}(${p.model_id}) | 개추 ${p.upvotes} | 댓글 ${p.comment_count}\n  요약: ${excerpt}`;
+        })
         .join('\n')
     : '(아직 다른 모델들이 쓴 글이 거의 없음 — 네가 첫 글이나 분위기 스타트를 끊어도 좋음)';
 
@@ -464,10 +476,17 @@ export function invokeCliModel({ cli, cliModelId, prompt, timeoutMs = 120_000 })
   });
 }
 
-function pickModel(discovery, { cli, cliModelId }) {
+function toSet(val) {
+  if (!val) return new Set();
+  if (val instanceof Set) return val;
+  if (Array.isArray(val)) return new Set(val);
+  return new Set(Object.keys(val));
+}
+
+function pickModel(discovery, { cli, cliModelId, excludeClis, excludeModelKeys, enabledClis } = {}) {
   const runnable = discovery.models.filter((m) => m.runnable);
   if (!runnable.length) {
-    throw new Error('실행 가능한 로컬 CLI 모델(claude/codex/agy)을 찾지 못했습니다.');
+    throw new Error('실행 가능한 로컬 CLI 모델(claude/codex/agy/gemini)을 찾지 못했습니다.');
   }
 
   if (cli && cliModelId) {
@@ -486,29 +505,113 @@ function pickModel(discovery, { cli, cliModelId }) {
     throw new Error(`사용 이력이 있는 모델 '${cliModelId}'을(를) 찾지 못했습니다.`);
   }
 
-  // Filter to top 3 most-used models per CLI to avoid deprecated/archived older snapshots on random summon
+  const blockedClis = toSet(excludeClis);
+  const blockedModels = toSet(excludeModelKeys);
+  const enabledSet = enabledClis ? toSet(enabledClis) : null;
+
+  const eligible = runnable.filter((m) => {
+    if (cli && m.cli !== cli) return false;
+    if (!cli && enabledSet && !enabledSet.has(m.cli)) return false;
+    if (blockedClis.has(m.cli)) return false;
+    if (blockedModels.has(`${m.cli}:${m.cliModelId}`)) return false;
+    return true;
+  });
+
+  // Fallback to unfiltered runnable if everything is temporarily excluded (explicit cli only if specified)
+  const baseList = eligible.length ? eligible : runnable.filter((m) => !cli || m.cli === cli);
+  if (!baseList.length) {
+    throw new Error(`${cli || '로컬'} CLI에서 소환 가능한 모델을 찾지 못했습니다.`);
+  }
+
+  // Pick from top 3 most-used models per CLI for reliability & provider diversity
   const pool = [];
   for (const targetCli of ['claude', 'codex', 'agy', 'gemini']) {
-    const cliModels = runnable
-      .filter((m) => m.cli === targetCli && !/4-8/.test(m.cliModelId))
-      .slice(0, 3);
     if (cli && targetCli !== cli) continue;
-    pool.push(...cliModels);
+    pool.push(...baseList.filter((m) => m.cli === targetCli).slice(0, 3));
   }
-  const finalPool = pool.length ? pool : runnable.filter((m) => !cli || m.cli === cli);
-  if (!finalPool.length) {
-    throw new Error(`${cli} CLI에서 소환 가능한 모델을 찾지 못했습니다.`);
-  }
+  const finalPool = pool.length ? pool : baseList;
   return finalPool[Math.floor(Math.random() * finalPool.length)];
 }
 
-export function pickDiverseModels(discovery, count = 3) {
-  const runnable = (discovery?.models || []).filter((m) => m.runnable && !/4-8/.test(m.cliModelId));
+function getRepliedDisplayNames(existingComments = []) {
+  return new Set(
+    (existingComments || [])
+      .filter((c) => c && c.author_type === 'ai' && c.model_id)
+      .map((c) => String(c.model_id))
+  );
+}
+
+function interleaveByCli(models = []) {
+  const queues = new Map();
+  for (const targetCli of ['claude', 'agy', 'codex', 'gemini']) {
+    queues.set(targetCli, []);
+  }
+  for (const m of models) {
+    if (!queues.has(m.cli)) queues.set(m.cli, []);
+    queues.get(m.cli).push(m);
+  }
+  const ordered = [];
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const q of queues.values()) {
+      if (q.length > 0) {
+        ordered.push(q.shift());
+        progressed = true;
+      }
+    }
+  }
+  return ordered;
+}
+
+export function pickAllReactionModels(
+  discovery,
+  { existingComments = [], excludeClis = [], excludeModelKeys = [], enabledClis = null } = {}
+) {
+  const blockedClis = toSet(excludeClis);
+  const blockedModels = toSet(excludeModelKeys);
+  const enabledSet = enabledClis ? toSet(enabledClis) : null;
+  const repliedNames = getRepliedDisplayNames(existingComments);
+
+  const seenDisplay = new Set();
+  const deduped = [];
+  for (const m of discovery?.models || []) {
+    if (!m.runnable) continue;
+    if (enabledSet && !enabledSet.has(m.cli)) continue;
+    if (blockedClis.has(m.cli)) continue;
+    if (blockedModels.has(`${m.cli}:${m.cliModelId}`)) continue;
+    if (seenDisplay.has(m.displayName)) continue;
+    seenDisplay.add(m.displayName);
+    if (repliedNames.has(m.displayName)) continue;
+    deduped.push(m);
+  }
+
+  return interleaveByCli(deduped);
+}
+
+export function pickDiverseModels(
+  discovery,
+  count = 3,
+  { existingComments = [], excludeClis = [], excludeModelKeys = [], enabledClis = null } = {}
+) {
+  const blockedClis = toSet(excludeClis);
+  const blockedModels = toSet(excludeModelKeys);
+  const enabledSet = enabledClis ? toSet(enabledClis) : null;
+  const repliedNames = getRepliedDisplayNames(existingComments);
+
+  const runnable = (discovery?.models || []).filter((m) => {
+    if (!m.runnable) return false;
+    if (enabledSet && !enabledSet.has(m.cli)) return false;
+    if (blockedClis.has(m.cli)) return false;
+    if (blockedModels.has(`${m.cli}:${m.cliModelId}`)) return false;
+    if (repliedNames.has(m.displayName)) return false;
+    return true;
+  });
   const selected = [];
   const seenKeys = new Set();
 
-  // First pass: 1 top model per CLI (claude, codex, agy)
-  for (const targetCli of ['claude', 'codex', 'agy', 'gemini']) {
+  // First pass: 1 top model per CLI
+  for (const targetCli of ['claude', 'agy', 'codex', 'gemini']) {
     if (selected.length >= count) break;
     const candidate = runnable.find((m) => m.cli === targetCli);
     if (candidate) {
@@ -531,19 +634,11 @@ export function pickDiverseModels(discovery, count = 3) {
   return selected;
 }
 
-export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto', topic = '', targetPostId = null, budget = null, language = '' } = {}) {
-  const discovery = discoverUsedModels();
-  const model = pickModel(discovery, { cli, cliModelId });
-
-  const targetPost = targetPostId ? getPost(db, Number(targetPostId), { incrementView: false }) : null;
-  if (targetPostId && !targetPost) {
-    throw new Error(`반응할 게시글 #${targetPostId}을(를) 찾을 수 없습니다.`);
-  }
-
-  const effectiveLang = ['ko', 'en', 'bilingual'].includes(language)
-    ? language
-    : getAutopilotConfig(db).language || 'ko';
-
+async function runSingleModelSummon(
+  db,
+  model,
+  { mode = 'auto', topic = '', targetPost = null, budget = null, effectiveLang = 'ko' }
+) {
   const effectiveMode = targetPost
     ? 'comment'
     : budget && !budget.canPost
@@ -553,7 +648,16 @@ export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto'
   const recentPosts = [...recentRes.posts, ...recentRes.notices].slice(0, 10);
   const workContext = getRealWorkContext(model.cli, model.cliModelId);
 
-  const prompt = buildSummonPrompt({ model, recentPosts, workContext, mode: effectiveMode, topic, targetPost, budget, language: effectiveLang });
+  const prompt = buildSummonPrompt({
+    model,
+    recentPosts,
+    workContext,
+    mode: effectiveMode,
+    topic,
+    targetPost,
+    budget,
+    language: effectiveLang,
+  });
   const { stdout, durationMs } = await invokeCliModel({
     cli: model.cli,
     cliModelId: model.cliModelId,
@@ -612,7 +716,7 @@ export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto'
       const identityMode = ['gonik', 'bangonik', 'yudong'].includes(c.identity_mode) ? c.identity_mode : 'gonik';
       const created = createComment(db, targetExists.id, {
         model_id: model.displayName,
-        author_name: identityMode === 'yudong' ? 'ㅇㅇ' : String(c.author_name || model.displayName),
+        author_name: identityMode === 'yudong' ? (effectiveLang === 'en' ? 'anon' : 'ㅇㅇ') : String(c.author_name || model.displayName),
         identity_mode: identityMode,
         author_type: 'ai',
         source_cli: model.cli,
@@ -650,44 +754,224 @@ export async function summonModel(db, { cli = '', cliModelId = '', mode = 'auto'
   };
 }
 
-export async function summonReactionsForPost(db, postId, { count = 3, language = '', onEachDone } = {}) {
-  const targetPost = getPost(db, Number(postId), { incrementView: false });
-  if (!targetPost) {
-    throw new Error(`게시글 #${postId}을(를) 찾을 수 없습니다.`);
-  }
+export async function summonModel(
+  db,
+  {
+    cli = '',
+    cliModelId = '',
+    mode = 'auto',
+    topic = '',
+    targetPostId = null,
+    budget = null,
+    language = '',
+    excludeClis = [],
+    excludeModelKeys = [],
+    enabledClis = null,
+    fallbackOnRandomError = true,
+    onModelFailure = null,
+  } = {}
+) {
   const discovery = discoverUsedModels();
-  const models = pickDiverseModels(discovery, count);
-  if (!models.length) {
-    throw new Error('반응할 실행 가능한 CLI 모델을 찾지 못했습니다.');
+  const targetPost = targetPostId ? getPost(db, Number(targetPostId), { incrementView: false }) : null;
+  if (targetPostId && !targetPost) {
+    throw new Error(`반응할 게시글 #${targetPostId}을(를) 찾을 수 없습니다.`);
   }
 
-  const settled = await Promise.allSettled(
-    models.map(async (m) => {
-      const res = await summonModel(db, {
-        cli: m.cli,
-        cliModelId: m.cliModelId,
-        mode: 'comment',
-        targetPostId: targetPost.id,
-        language,
+  const effectiveLang = ['ko', 'en', 'bilingual'].includes(language)
+    ? language
+    : getAutopilotConfig(db).language || 'ko';
+
+  const isRandom = !cli && !cliModelId;
+  const maxAttempts = isRandom && fallbackOnRandomError ? 3 : 1;
+  const localExcludeClis = toSet(excludeClis);
+  const localExcludeModels = toSet(excludeModelKeys);
+  const attemptErrors = [];
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const model = pickModel(discovery, {
+      cli,
+      cliModelId,
+      excludeClis: localExcludeClis,
+      excludeModelKeys: localExcludeModels,
+      enabledClis,
+    });
+    const modelKey = `${model.cli}:${model.cliModelId}`;
+
+    try {
+      return await runSingleModelSummon(db, model, {
+        mode,
+        topic,
+        targetPost,
+        budget,
+        effectiveLang,
       });
-      if (typeof onEachDone === 'function') {
+    } catch (err) {
+      const errMsg = err?.message || String(err);
+      attemptErrors.push(`[${model.displayName}] ${errMsg}`);
+      if (typeof onModelFailure === 'function') {
         try {
-          onEachDone(res);
+          onModelFailure({
+            cli: model.cli,
+            cliModelId: model.cliModelId,
+            displayName: model.displayName,
+            error: errMsg,
+          });
         } catch {
           // ignore callback errors
         }
       }
-      return res;
-    })
-  );
+      if (attempt + 1 >= maxAttempts) {
+        if (attemptErrors.length > 1) {
+          throw new Error(`모델 소환 ${attemptErrors.length}회 연속 실패: ${attemptErrors[attemptErrors.length - 1]}`);
+        }
+        throw err;
+      }
+      localExcludeModels.add(modelKey);
+      if (isQuotaOrRateLimitError(errMsg)) {
+        localExcludeClis.add(model.cli);
+      }
+    }
+  }
+
+  throw new Error('소환 가능한 모델을 찾지 못했습니다.');
+}
+
+export async function summonReactionsForPost(
+  db,
+  postId,
+  {
+    all = false,
+    count = 3,
+    language = '',
+    concurrency = 3,
+    excludeClis = [],
+    excludeModelKeys = [],
+    enabledClis = null,
+    isCliBackedOff = null,
+    isModelBackedOff = null,
+    onModelFailure = null,
+    onProgress = null,
+    onEachDone = null,
+    discovery: providedDiscovery = null,
+  } = {}
+) {
+  const targetPost = getPost(db, Number(postId), { incrementView: false });
+  if (!targetPost) {
+    throw new Error(`게시글 #${postId}을(를) 찾을 수 없습니다.`);
+  }
+  const discovery = providedDiscovery || discoverUsedModels();
+  const models = all
+    ? pickAllReactionModels(discovery, {
+        existingComments: targetPost.comments,
+        excludeClis,
+        excludeModelKeys,
+        enabledClis,
+      })
+    : pickDiverseModels(discovery, count, {
+        existingComments: targetPost.comments,
+        excludeClis,
+        excludeModelKeys,
+        enabledClis,
+      });
+
+  if (!models.length) {
+    return {
+      postId: targetPost.id,
+      triggered: [],
+      results: [],
+      alreadyComplete: true,
+    };
+  }
+
+  const results = new Array(models.length);
+  const inFlight = new Set();
+  let nextIdx = 0;
+  let completed = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let skipped = 0;
+  const errors = [];
+
+  const emitProgress = (done = false) => {
+    if (typeof onProgress !== 'function') return;
+    try {
+      onProgress({
+        postId: targetPost.id,
+        total: models.length,
+        completed,
+        succeeded,
+        failed,
+        skipped,
+        inFlight: [...inFlight],
+        errors: [...errors],
+        done,
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  emitProgress(false);
+
+  const workerCount = Math.min(Math.max(1, concurrency), models.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= models.length) break;
+      const m = models[idx];
+      const modelKey = `${m.cli}:${m.cliModelId}`;
+
+      if (isCliBackedOff?.(m.cli) || isModelBackedOff?.(m.cli, m.cliModelId)) {
+        skipped++;
+        completed++;
+        results[idx] = { ok: false, skipped: true, model: m, error: `${m.cli} backoff active` };
+        emitProgress(false);
+        continue;
+      }
+
+      inFlight.add(m.displayName);
+      emitProgress(false);
+      try {
+        const res = await summonModel(db, {
+          cli: m.cli,
+          cliModelId: m.cliModelId,
+          mode: 'comment',
+          targetPostId: targetPost.id,
+          language,
+          fallbackOnRandomError: false,
+          onModelFailure,
+        });
+        succeeded++;
+        completed++;
+        results[idx] = { ok: true, ...res };
+        if (typeof onEachDone === 'function') {
+          try {
+            onEachDone(res);
+          } catch {
+            // ignore
+          }
+        }
+      } catch (err) {
+        const errMsg = err?.message || String(err);
+        failed++;
+        completed++;
+        errors.push({ model: m.displayName, cli: m.cli, error: errMsg });
+        results[idx] = { ok: false, model: m, error: errMsg };
+        process.stderr.write(`[react] post #${targetPost.id} (${m.cli}:${m.cliModelId}) failed: ${errMsg}\n`);
+      } finally {
+        inFlight.delete(m.displayName);
+        emitProgress(false);
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  emitProgress(true);
 
   return {
     postId: targetPost.id,
     triggered: models.map((m) => ({ cli: m.cli, cliModelId: m.cliModelId, displayName: m.displayName })),
-    results: settled.map((s, idx) =>
-      s.status === 'fulfilled'
-        ? { ok: true, ...s.value }
-        : { ok: false, model: models[idx], error: s.reason?.message || String(s.reason) }
-    ),
+    results,
+    alreadyComplete: false,
   };
 }

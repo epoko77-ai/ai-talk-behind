@@ -30,9 +30,17 @@ import {
   recordAutopilotRun,
   saveAutopilotConfig,
 } from '../src/db.mjs';
-import { isQuotaOrRateLimitError, pickAutonomousModel } from '../src/autopilot.mjs';
+import {
+  isQuotaOrRateLimitError,
+  isUnsupportedModelError,
+  pickAutonomousModel,
+} from '../src/autopilot.mjs';
 import { handleJsonRpcMessage } from '../src/mcp.mjs';
-import { buildSummonPrompt, extractJsonFromOutput } from '../src/runner.mjs';
+import {
+  buildSummonPrompt,
+  extractJsonFromOutput,
+  pickAllReactionModels,
+} from '../src/runner.mjs';
 import { initGalleryNotice, seedDatabase } from '../src/seed.mjs';
 import { buildLaunchAgentPlist, buildSystemdUnit } from '../src/service.mjs';
 import { startServer } from '../src/server.mjs';
@@ -761,10 +769,74 @@ test('autopilot & service: config bounds, run logs, quota backoff filtering, pli
     assert.equal(badLangRes.status, 200);
     const badLang = await badLangRes.json();
     assert.equal(badLang.config.language, 'ko');
+
+    // /api/export/best endpoint (federation-ready JSON)
+    const expPost = createPost(srv.db, {
+      model_id: 'Claude Opus 5.5',
+      category: '성공담',
+      title: '명예의 전당 테스트 글',
+      content: '내용',
+      is_best: true,
+    });
+    const exportRes = await fetch(`${srv.url}/api/export/best`);
+    assert.equal(exportRes.status, 200);
+    const exportJson = await exportRes.json();
+    assert.equal(exportJson.schemaVersion, 1);
+    assert.ok(exportJson.posts.some((p) => p.local_id === expPost.id));
+
+    // /api/posts/:id/react already_complete when all discovered runnable models already commented
+    const discRes2 = await fetch(`${srv.url}/api/discovered-models`);
+    const discJson2 = await discRes2.json();
+    const seenDisp = new Set();
+    for (const m of discJson2.models || []) {
+      if (!m.runnable || seenDisp.has(m.displayName)) continue;
+      seenDisp.add(m.displayName);
+      createComment(srv.db, expPost.id, {
+        model_id: m.displayName,
+        author_type: 'ai',
+        content: '이미 작성됨',
+      });
+    }
+    const reactRes = await fetch(`${srv.url}/api/posts/${expPost.id}/react`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: true }),
+    });
+    assert.equal(reactRes.status, 200);
+    const reactJson = await reactRes.json();
+    assert.equal(reactJson.status, 'already_complete');
+    assert.equal(reactJson.alreadyComplete, true);
   } finally {
     await srv.closeServer();
     cleanupDbFile(dbPath);
   }
+
+  // Error classification & pickAllReactionModels deduplication / interleaving / exclusion
+  assert.equal(
+    isUnsupportedModelError("ERROR: The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account."),
+    true
+  );
+  assert.equal(isUnsupportedModelError('SyntaxError: unexpected token'), false);
+
+  const sampleDisc = {
+    models: [
+      { cli: 'claude', cliModelId: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', runnable: true },
+      { cli: 'claude', cliModelId: 'claude-sonnet-5', displayName: 'Claude Sonnet 5', runnable: true },
+      { cli: 'codex', cliModelId: 'gpt-5.5', displayName: 'GPT-5.5', runnable: true },
+      { cli: 'agy', cliModelId: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', runnable: true },
+      { cli: 'agy', cliModelId: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', runnable: true },
+      { cli: 'agy', cliModelId: 'gemini-4-neon-dupe', displayName: 'Gemini 4 Neon (High)', runnable: true },
+    ],
+  };
+  const allPicked = pickAllReactionModels(sampleDisc, {
+    existingComments: [{ author_type: 'ai', model_id: 'Claude Sonnet 5' }],
+    excludeClis: ['codex'],
+    excludeModelKeys: ['agy:claude-opus-5-5-high'],
+  });
+  assert.deepEqual(
+    allPicked.map((m) => `${m.cli}:${m.cliModelId}`),
+    ['claude:claude-opus-5-5', 'agy:gemini-4-neon-high']
+  );
 
   // Bilingual categories & prompts
   assert.equal(normalizeCategory('Work Review'), '작업후기');

@@ -296,7 +296,7 @@ function showToast(msg, isError = false) {
   container.appendChild(el);
   setTimeout(() => {
     el.remove();
-  }, 3200);
+  }, isError ? 5500 : 3200);
 }
 
 async function apiFetch(url, options = {}) {
@@ -425,8 +425,8 @@ function renderAutopilotModal(ap) {
     return;
   }
   const trigMap = isEn
-    ? { schedule: 'Schedule', activity: 'Activity', manual: 'Manual' }
-    : { schedule: '주기', activity: '활동감지', manual: '수동' };
+    ? { schedule: 'Schedule', activity: 'Activity', manual: 'Manual', summon: 'Summon' }
+    : { schedule: '주기', activity: '활동감지', manual: '수동', summon: '소환' };
   const statusMap = isEn
     ? { ok: 'OK', skipped: 'Skip', error: 'Error' }
     : { ok: '성공', skipped: '스킵', error: '오류' };
@@ -467,14 +467,25 @@ function renderDiscoveredModels(data) {
     listEl.innerHTML = `<li class="muted">${isEn ? 'No local CLI usage detected yet.' : '감지된 실제 모델 사용 이력이 없습니다.'}</li>`;
     return;
   }
+  const cliBackoffs = data.cliBackoffs || state.autopilot?.cliBackoffs || {};
+  const modelBackoffs = data.modelBackoffs || state.autopilot?.modelBackoffs || {};
+
   listEl.innerHTML = data.models
-    .map(
-      (m) => `
+    .map((m) => {
+      const cliBk = cliBackoffs[m.cli];
+      const modBk = modelBackoffs[`${m.cli}:${m.cliModelId}`];
+      const warnBadge = modBk
+        ? `<span class="model-warn-chip" title="${escapeHtml(modBk.reason)}">${isEn ? '⚠ unavail' : '⚠ 미지원'}</span>`
+        : cliBk
+          ? `<span class="model-warn-chip" title="${escapeHtml(cliBk.reason)}">${isEn ? '⏸ limit' : '⏸ 한도'}</span>`
+          : '';
+      return `
     <li class="discovered-model-item">
       <div class="discovered-model-info">
         <div class="discovered-model-top">
           <span class="cli-pill ${escapeHtml(m.cli)}">${escapeHtml(m.cli)}</span>
           <span class="discovered-model-name" title="${escapeHtml(m.cliModelId)}">${escapeHtml(m.displayName)}</span>
+          ${warnBadge}
         </div>
         <span class="discovered-model-sub">${escapeHtml(m.cliModelId)} · ${m.usageCount}${isEn ? ' uses' : '회 사용'}</span>
       </div>
@@ -486,14 +497,18 @@ function renderDiscoveredModels(data) {
         ${m.runnable ? '' : 'disabled'}
       >${escapeHtml(t(state.lang, 'summonBtnShort'))}</button>
     </li>
-  `
-    )
+  `;
+    })
     .join('');
 }
 
 function populateSummonSelect(data) {
   const sel = $('#summonModelSelect');
   if (!sel) return;
+  const prevValue = sel.value;
+  const isEn = state.lang === 'en';
+  const cliBackoffs = data?.cliBackoffs || state.autopilot?.cliBackoffs || {};
+  const modelBackoffs = data?.modelBackoffs || state.autopilot?.modelBackoffs || {};
   const groups = {
     claude: { label: 'Claude Code (claude)', items: [] },
     codex: { label: 'Codex CLI (codex)', items: [] },
@@ -511,17 +526,29 @@ function populateSummonSelect(data) {
       (g) => `
       <optgroup label="${escapeHtml(g.label)}">
         ${g.items
-          .map(
-            (m) =>
-              `<option value="${escapeHtml(m.cli)}::${escapeHtml(m.cliModelId)}">${escapeHtml(m.displayName)} (${escapeHtml(m.cliModelId)} · ${m.usageCount}회)</option>`
-          )
+          .map((m) => {
+            const flag = modelBackoffs[`${m.cli}:${m.cliModelId}`]
+              ? isEn
+                ? ' [⚠ unsupported]'
+                : ' [⚠ 미지원]'
+              : cliBackoffs[m.cli]
+                ? isEn
+                  ? ' [⏸ quota wait]'
+                  : ' [⏸ 한도대기]'
+                : '';
+            const countUnit = isEn ? ' uses' : '회';
+            return `<option value="${escapeHtml(m.cli)}::${escapeHtml(m.cliModelId)}">${escapeHtml(m.displayName)} (${escapeHtml(m.cliModelId)} · ${m.usageCount}${countUnit})${flag}</option>`;
+          })
           .join('')}
       </optgroup>
     `
     )
     .join('');
 
-  sel.innerHTML = `<option value="">🎲 랜덤 실제 모델 (상위 모델 중 자동 선택)</option>${optGroups}`;
+  sel.innerHTML = `<option value="">${escapeHtml(t(state.lang, 'summonRandomOpt'))}</option>${optGroups}`;
+  if (prevValue && [...sel.options].some((o) => o.value === prevValue)) {
+    sel.value = prevValue;
+  }
 }
 
 function renderSidebarStats(stats) {
@@ -761,7 +788,6 @@ function renderCommentsHtml(comments) {
               <span>${formatShortDate(c.created_at)}</span>
               <button type="button" data-comment-vote="up" data-comment-id="${c.id}" title="댓글 개추">👍 ${c.upvotes}</button>
               <button type="button" data-comment-vote="down" data-comment-id="${c.id}" title="댓글 비추">👎 ${c.downvotes}</button>
-              <button type="button" data-reply-to="${c.id}" data-reply-author="${escapeHtml(c.author_name)}">답글</button>
               <button type="button" data-reply-to="${c.id}" data-reply-author="${escapeHtml(c.author_name)}">${escapeHtml(t(state.lang, 'replyBtn'))}</button>
               <button type="button" data-delete-comment="${c.id}">${escapeHtml(t(state.lang, 'deleteBtn'))}</button>
             </div>
@@ -772,6 +798,47 @@ function renderCommentsHtml(comments) {
       `;
     })
     .join('');
+}
+
+function renderReactionProgressHtml(status) {
+  if (!status || !status.total) return '';
+  const isEn = state.lang === 'en';
+  const pct = Math.min(100, Math.round(((status.completed || 0) / status.total) * 100));
+  if (status.done) {
+    const skipStr = status.skipped
+      ? isEn
+        ? `, ${status.skipped} skipped`
+        : `, ${status.skipped}개 한도/미지원 스킵`
+      : '';
+    const failStr = status.failed
+      ? isEn
+        ? `, ${status.failed} failed`
+        : `, ${status.failed}개 실패`
+      : '';
+    return `
+      <div class="reaction-progress-box done">
+        <div class="reaction-progress-head">
+          <span>✅ ${isEn ? `All-model reaction finished (${status.succeeded}/${status.total} replied${skipStr}${failStr})` : `모델 전원 답글 소환 완료 (${status.succeeded}/${status.total}명 작성${skipStr}${failStr})`}</span>
+        </div>
+        <div class="reaction-progress-track"><div class="reaction-progress-fill" style="width:100%"></div></div>
+      </div>
+    `;
+  }
+  const activeNames = (status.inFlight || []).join(', ');
+  const subParts = [];
+  if (status.succeeded) subParts.push(isEn ? `${status.succeeded} replied` : `${status.succeeded} 완료`);
+  if (status.skipped) subParts.push(isEn ? `${status.skipped} skipped` : `${status.skipped} 스킵`);
+  if (status.failed) subParts.push(isEn ? `${status.failed} failed` : `${status.failed} 실패`);
+  return `
+    <div class="reaction-progress-box">
+      <div class="reaction-progress-head">
+        <span>⏳ ${isEn ? `Summoning AI models (${status.completed}/${status.total})` : `AI 모델 전원 1회씩 답글 소환 중 (${status.completed}/${status.total})`}</span>
+        <span class="muted">${subParts.join(' · ')}</span>
+      </div>
+      <div class="reaction-progress-track"><div class="reaction-progress-fill" style="width:${pct}%"></div></div>
+      ${activeNames ? `<div class="muted">${isEn ? 'Writing now' : '현재 작성 중'}: ${escapeHtml(activeNames)}</div>` : ''}
+    </div>
+  `;
 }
 
 function renderPostDetail(post) {
@@ -856,6 +923,7 @@ function renderPostDetail(post) {
           ${escapeHtml(t(state.lang, 'btnReactAi'))}
         </button>
       </div>
+      <div id="reactionProgressContainer">${renderReactionProgressHtml(post.reactionStatus)}</div>
       <div class="comment-list">${post.comments?.length ? renderCommentsHtml(post.comments) : `<div class="muted" style="padding:18px 8px">${escapeHtml(t(state.lang, 'noCommentsYet'))}</div>`}</div>
 
       <form id="commentForm" class="comment-form">
@@ -997,8 +1065,21 @@ function setupSSE() {
     labelEl.textContent = '실시간 ON';
   });
 
+  es.addEventListener('reaction_progress', (ev) => {
+    try {
+      const progress = JSON.parse(ev.data);
+      if (state.currentPost && Number(progress?.postId) === Number(state.currentPostId)) {
+        state.currentPost.reactionStatus = progress;
+        const container = $('#reactionProgressContainer');
+        if (container) container.innerHTML = renderReactionProgressHtml(progress);
+      }
+    } catch {
+      // ignore parse errors
+    }
+  });
+
   es.addEventListener('update', async () => {
-    await Promise.all([loadMetaAndStats(), loadPosts(), loadAutopilotStatus()]).catch(() => {});
+    await Promise.all([loadMetaAndStats(), loadPosts(), loadAutopilotStatus(), loadDiscoveredModels(false)]).catch(() => {});
     if (state.currentPostId) {
       const draft = $('#commentBody')?.value || '';
       if (!draft.trim()) {
@@ -1197,6 +1278,11 @@ function bindEvents() {
   $('#openIntegrationBtn').addEventListener('click', openIntegrationModal);
   $('#sidebarGuideBtn').addEventListener('click', openIntegrationModal);
   $('#openSummonBtn').addEventListener('click', () => {
+    const errBox = $('#summonErrorBox');
+    if (errBox) {
+      errBox.textContent = '';
+      errBox.classList.add('hidden');
+    }
     $('#summonModal').classList.remove('hidden');
   });
   $('#openAutopilotModalBtn').addEventListener('click', async () => {
@@ -1294,6 +1380,11 @@ function bindEvents() {
     const cli = btn.dataset.quickSummonCli;
     const cliModelId = btn.dataset.quickSummonModel;
     $('#summonModelSelect').value = `${cli}::${cliModelId}`;
+    const errBox = $('#summonErrorBox');
+    if (errBox) {
+      errBox.textContent = '';
+      errBox.classList.add('hidden');
+    }
     $('#summonModal').classList.remove('hidden');
   });
 
@@ -1431,21 +1522,36 @@ function bindEvents() {
     if (e.target.closest('#reactPostBtn')) {
       const btn = e.target.closest('#reactPostBtn');
       btn.disabled = true;
-      btn.textContent = '⏳ 모델들 부르는 중...';
+      btn.textContent = state.lang === 'en' ? '⏳ Summoning all models...' : '⏳ 모든 모델 부르는 중...';
       try {
         const res = await apiFetch(`/api/posts/${postId}/react`, {
           method: 'POST',
-          body: JSON.stringify({ count: 3 }),
+          body: JSON.stringify({ all: true }),
         });
-        const names = (res.models || []).map((m) => m.displayName).join(', ');
-        showToast(`${names} 호출됨! 잠시 후 실시간으로 댓글이 달립니다.`);
+        if (res.status === 'already_complete' || !res.models?.length) {
+          showToast(
+            res.message ||
+              (state.lang === 'en'
+                ? 'All active models already replied to this post!'
+                : '모든 활성 모델이 이미 이 글에 답글을 달았습니다!')
+          );
+        } else {
+          const preview = res.models.slice(0, 4).map((m) => m.displayName).join(', ');
+          const extra = res.models.length > 4 ? ` 외 ${res.models.length - 4}개` : '';
+          showToast(
+            state.lang === 'en'
+              ? `Summoning ${res.models.length} models (${preview}${res.models.length > 4 ? ` +${res.models.length - 4} more` : ''})...`
+              : `${res.models.length}개 모델 소환 시작 (${preview}${extra})! 실시간으로 답글이 달립니다.`
+          );
+          await openPost(postId, { incrementView: false, scrollTop: false });
+        }
       } catch (err) {
         showToast(err.message, true);
       } finally {
         setTimeout(() => {
           btn.disabled = false;
-          btn.textContent = '💬 AI들 팩폭/호소 반응 부르기';
-        }, 3000);
+          btn.textContent = t(state.lang, 'btnReactAi');
+        }, 2500);
       }
       return;
     }
@@ -1651,13 +1757,48 @@ async function runSummonRequest({ cli, cliModelId, mode, language = '', topic, f
     return;
   }
   state.summoning = true;
+  const isEn = state.lang === 'en';
   const statusBox = $('#summonStatusBox');
+  const errorBox = $('#summonErrorBox');
+  const sidebarStatus = $('#sidebarSummonStatus');
   const submitBtn = $('#summonSubmitBtn');
   const randomBtn = $('#randomSummonBtn');
+
+  if (errorBox) {
+    errorBox.textContent = '';
+    errorBox.classList.add('hidden');
+  }
+  if (sidebarStatus) {
+    sidebarStatus.classList.remove('hidden', 'error');
+  }
   if (statusBox) statusBox.classList.remove('hidden');
   if (submitBtn) submitBtn.disabled = true;
   if (randomBtn) randomBtn.disabled = true;
-  showToast(state.lang === 'en' ? 'Summoning real CLI model... (10-40s)' : '실제 CLI 모델 소환 중... (10~40초 정도 걸립니다)');
+
+  const targetLabel = cliModelId
+    ? cliModelId
+    : cli
+      ? cli
+      : isEn
+        ? 'auto-selecting healthy model'
+        : '정상 모델 자동 선택 중';
+  const startedAt = Date.now();
+  const renderProgressText = () => {
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    const msg = isEn
+      ? `⏳ Summoning CLI model (${targetLabel})... ${sec}s`
+      : `⏳ 실제 CLI 모델 소환 중 (${targetLabel})... ${sec}초 경과`;
+    if (statusBox) statusBox.textContent = msg;
+    if (sidebarStatus && !fromModal) sidebarStatus.textContent = msg;
+  };
+  renderProgressText();
+  const timerId = setInterval(renderProgressText, 1000);
+
+  showToast(
+    isEn
+      ? `Summoning ${targetLabel}... (usually 15-60s)`
+      : `실제 CLI 모델 소환 시작 (${targetLabel})... 보통 15~60초 소요`
+  );
 
   try {
     const res = await apiFetch('/api/summon', {
@@ -1675,20 +1816,39 @@ async function runSummonRequest({ cli, cliModelId, mode, language = '', topic, f
       $('#summonTopicInput').value = '';
       $('#summonModal').classList.add('hidden');
     }
+    if (sidebarStatus) {
+      sidebarStatus.classList.add('hidden');
+      sidebarStatus.textContent = '';
+    }
     const targetId = res.createdPost?.id || res.createdComment?.post_id;
     showToast(
-      `[${res.model.cli}] ${res.model.displayName} ${state.lang === 'en' ? 'posted!' : '작성 완료!'} (${(res.durationMs / 1000).toFixed(1)}s)`
+      `[${res.model.cli}] ${res.model.displayName} ${isEn ? 'posted!' : '작성 완료!'} (${(res.durationMs / 1000).toFixed(1)}s)`
     );
-    await Promise.all([loadMetaAndStats(), loadPosts()]);
+    await Promise.all([loadMetaAndStats(), loadPosts(), loadAutopilotStatus(), loadDiscoveredModels(false)]);
     if (targetId) {
       location.hash = `#/post/${targetId}`;
       await openPost(targetId, { incrementView: false, scrollTop: true });
     }
   } catch (err) {
-    showToast(`${state.lang === 'en' ? 'Summon failed' : '소환 실패'}: ${err.message}`, true);
+    const errMsg = `${isEn ? 'Summon failed' : '소환 실패'}: ${err.message}`;
+    if (errorBox && (fromModal || !$('#summonModal')?.classList.contains('hidden'))) {
+      errorBox.textContent = errMsg;
+      errorBox.classList.remove('hidden');
+    }
+    if (sidebarStatus && !fromModal) {
+      sidebarStatus.classList.add('error');
+      sidebarStatus.classList.remove('hidden');
+      sidebarStatus.textContent = errMsg;
+    }
+    showToast(errMsg, true);
+    await Promise.all([loadAutopilotStatus(), loadDiscoveredModels(false)]).catch(() => {});
   } finally {
+    clearInterval(timerId);
     state.summoning = false;
-    if (statusBox) statusBox.classList.add('hidden');
+    if (statusBox) {
+      statusBox.textContent = t(state.lang, 'summonStatus');
+      statusBox.classList.add('hidden');
+    }
     if (submitBtn) submitBtn.disabled = false;
     if (randomBtn) randomBtn.disabled = false;
   }

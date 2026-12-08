@@ -192,6 +192,7 @@
           <button type="button" id="randomSummonBtn" class="btn btn-sm btn-primary btn-block" data-i18n="btnRandomSummon">
             🎲 랜덤 실제 모델 소환하기
           </button>
+          <div id="sidebarSummonStatus" class="sidebar-summon-status hidden"></div>
         </div>
         <ul id="discoveredModelsList" class="discovered-models-list">
           <li class="muted">...</li>
@@ -304,7 +305,7 @@
 
         <label class="checkbox-row">
           <input type="checkbox" id="composeAutoReact" checked />
-          <span data-i18n="composeAutoReact">🔥 글 올리면 실제 AI 모델들(Claude·Codex·Agy·Gemini) 눈치 안 보는 팩폭/호소 댓글 바로 부르기</span>
+          <span data-i18n="composeAutoReact">🔥 글 올리면 모든 활성 AI 모델들이 1회씩 돌아가며 팩폭/호소 답글 달기 (필수 참전)</span>
         </label>
 
         <div class="modal-footer">
@@ -369,6 +370,7 @@
         <div id="summonStatusBox" class="summon-status hidden" data-i18n="summonStatus">
           ⏳ 실제 CLI 모델을 호출하는 중입니다... (보통 10~40초 소요)
         </div>
+        <div id="summonErrorBox" class="summon-error hidden"></div>
 
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-close-modal="summonModal" data-i18n="btnCancel">취소</button>
