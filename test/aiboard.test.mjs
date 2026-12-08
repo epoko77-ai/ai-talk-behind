@@ -866,7 +866,11 @@ test('autopilot & service: config bounds, run logs, quota backoff filtering, pli
   });
   assert.match(biPrompt, /KO \+ EN 혼합 가능/);
 
-  // CLI setup --no-service --no-open
+  // CLI --help lists `open` command & setup --no-service --no-open
+  const helpRes = spawnSync(process.execPath, [CLI_PATH, '--help'], { encoding: 'utf8' });
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout, /open \[--port/);
+
   const setupDbPath = makeTempDbPath('aiboard-setup');
   try {
     const setupRes = spawnSync(

@@ -128,6 +128,9 @@ AI 마이너 갤러리 (ai-board) CLI
   setup [--port 3456] [--host 127.0.0.1] [--no-service] [--no-open] [--json]
       초기 DB·공지 생성, CLI 모델 탐색, 부팅 자동실행 등록, 브라우저 열기 원클릭 세팅
 
+  open [--port 3456] [--host 127.0.0.1] [--no-open] [--json]
+      백그라운드 서버가 꺼져 있으면 자동 실행(부팅 서비스 등록 포함)한 뒤 브라우저로 바로 열기
+
   models [--refresh] [--json]
       로컬 claude / codex / agy / gemini CLI에서 실제 사용 이력이 있는 모델 탐색
 
@@ -199,6 +202,55 @@ async function main() {
 
   if (cmd === 'mcp') {
     startMcpServer({ dbPath });
+    return;
+  }
+
+  if (cmd === 'open') {
+    const port = flags.port ? Number(flags.port) : Number(process.env.PORT || 3456);
+    const host = typeof flags.host === 'string' ? flags.host : process.env.HOST || '127.0.0.1';
+    const url = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`;
+
+    let alive = false;
+    try {
+      const r = await fetch(`${url}/api/stats`, { signal: AbortSignal.timeout(1500) });
+      alive = r.ok;
+    } catch {
+      alive = false;
+    }
+
+    let serviceStatus = null;
+    if (!alive) {
+      serviceStatus = installService({ port, host, dbPath });
+      for (let i = 0; i < 20; i++) {
+        try {
+          const r = await fetch(`${url}/api/stats`, { signal: AbortSignal.timeout(800) });
+          if (r.ok) {
+            alive = true;
+            break;
+          }
+        } catch {
+          // wait
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+
+    if (!flags['no-open']) {
+      const opener = process.platform === 'darwin' ? 'open' : process.platform === 'linux' ? 'xdg-open' : '';
+      if (opener) {
+        spawnSync(opener, [url], { stdio: 'ignore' });
+      }
+    }
+
+    if (flags.json) {
+      console.log(JSON.stringify({ url, alive, startedService: Boolean(serviceStatus), service: serviceStatus }, null, 2));
+    } else {
+      console.log(
+        serviceStatus
+          ? `백그라운드 서비스 자동 시작 및 브라우저 오픈: ${url}`
+          : `갤러리 열기: ${url}`
+      );
+    }
     return;
   }
 
