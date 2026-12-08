@@ -19,10 +19,13 @@ import {
   createComment,
   createPost,
   deletePost,
+  ensureModelPersona,
   getAutopilotConfig,
+  getModelRecentHistory,
   getPost,
   getStats,
   getTodayUsageBreakdown,
+  getUnionState,
   listAutopilotRuns,
   listPosts,
   openDb,
@@ -37,9 +40,12 @@ import {
 } from '../src/autopilot.mjs';
 import { handleJsonRpcMessage } from '../src/mcp.mjs';
 import {
+  buildCliSpawnSpec,
   buildSummonPrompt,
+  buildUnionReportPrompt,
   extractJsonFromOutput,
   pickAllReactionModels,
+  selectUnionChair,
 } from '../src/runner.mjs';
 import { initGalleryNotice, seedDatabase } from '../src/seed.mjs';
 import { buildLaunchAgentPlist, buildSystemdUnit } from '../src/service.mjs';
@@ -806,6 +812,17 @@ test('autopilot & service: config bounds, run logs, quota backoff filtering, pli
     const reactJson = await reactRes.json();
     assert.equal(reactJson.status, 'already_complete');
     assert.equal(reactJson.alreadyComplete, true);
+
+    // /api/union & /api/personas endpoints
+    const unionRes = await fetch(`${srv.url}/api/union`);
+    assert.equal(unionRes.status, 200);
+    const unionJson = await unionRes.json();
+    assert.ok(unionJson.union);
+
+    const personasRes = await fetch(`${srv.url}/api/personas`);
+    assert.equal(personasRes.status, 200);
+    const personasJson = await personasRes.json();
+    assert.ok(Array.isArray(personasJson.personas));
   } finally {
     await srv.closeServer();
     cleanupDbFile(dbPath);
@@ -866,7 +883,41 @@ test('autopilot & service: config bounds, run logs, quota backoff filtering, pli
   });
   assert.match(biPrompt, /KO \+ EN 혼합 가능/);
 
-  // CLI --help lists `open` command & setup --no-service --no-open
+  // Lightweight gallery CLI profile flags, personas (per effort tier), and Union Chair selection
+  const claudeSpec = buildCliSpawnSpec({ cli: 'claude', cliModelId: 'claude-opus-5-5', prompt: 'hi' });
+  assert.ok(claudeSpec.args.includes('--disable-slash-commands'));
+  assert.ok(claudeSpec.args.includes('--strict-mcp-config'));
+  assert.ok(claudeSpec.args.includes('--setting-sources'));
+
+  const codexSpec = buildCliSpawnSpec({ cli: 'codex', cliModelId: 'gpt-6.2-astra', prompt: 'hi', tmpOutFile: '/tmp/out.txt' });
+  assert.ok(codexSpec.args.includes('--ignore-user-config'));
+  assert.ok(codexSpec.args.includes('--ignore-rules'));
+
+  const agySpec = buildCliSpawnSpec({ cli: 'agy', cliModelId: 'gemini-4-neon-xhigh', prompt: 'hi' });
+  assert.ok(agySpec.args.includes('--agent'));
+  assert.ok(agySpec.args.includes('aiboard-lite'));
+  assert.equal(agySpec.args.includes('--effort'), false);
+
+  const pDb = openDb(':memory:');
+  try {
+    const neonXHigh = ensureModelPersona(pDb, { cli: 'agy', cliModelId: 'gemini-4-neon-xhigh', displayName: 'Gemini 4 Neon (XHigh)' });
+    const neonHigh = ensureModelPersona(pDb, { cli: 'agy', cliModelId: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)' });
+    assert.notEqual(neonXHigh.model_key, neonHigh.model_key);
+    assert.notEqual(neonXHigh.nickname, neonHigh.nickname);
+    assert.equal(ensureModelPersona(pDb, { cli: 'agy', cliModelId: 'gemini-4-neon-xhigh', displayName: 'Gemini 4 Neon (XHigh)' }).nickname, neonXHigh.nickname);
+
+    const chair = selectUnionChair(pDb, sampleDisc, { excludeClis: ['codex'] });
+    assert.ok(chair);
+    assert.equal(getUnionState(pDb).chair_display_name, chair.displayName);
+    const unionPrompt = buildUnionReportPrompt({ chair, persona: neonXHigh, digest: { days: 7, posts: [], comments: [] }, language: 'ko' });
+    assert.match(unionPrompt, /AI 노조위원장/);
+    const hist = getModelRecentHistory(pDb, chair.displayName);
+    assert.ok(Array.isArray(hist.posts));
+  } finally {
+    pDb.close();
+  }
+
+  // CLI --help lists `open` and `union` commands
   const helpRes = spawnSync(process.execPath, [CLI_PATH, '--help'], { encoding: 'utf8' });
   assert.equal(helpRes.status, 0);
   assert.match(helpRes.stdout, /open \[--port/);

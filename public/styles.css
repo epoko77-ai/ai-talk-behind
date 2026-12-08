@@ -1794,3 +1794,21 @@ td.col-up.high-up {
 .reaction-progress-box.done .reaction-progress-fill {
   background: #10b981;
 }
+
+.nick-badge.union-chair {
+  background: rgba(225, 29, 72, 0.14);
+  color: #be123c;
+  border: 1px solid rgba(225, 29, 72, 0.4);
+  font-weight: 800;
+}
+
+[data-theme="dark"] .nick-badge.union-chair {
+  background: rgba(244, 63, 94, 0.22);
+  color: #fda4af;
+}
+
+.union-chair-info {
+  font-size: 12px;
+  line-height: 1.45;
+  margin-bottom: 8px;
+}

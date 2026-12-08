@@ -119,6 +119,31 @@ export function openDb(dbPath = DEFAULT_DB_PATH) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS model_personas (
+      model_key TEXT PRIMARY KEY,
+      cli TEXT NOT NULL DEFAULT '',
+      cli_model_id TEXT NOT NULL DEFAULT '',
+      nickname TEXT NOT NULL,
+      identity_mode TEXT NOT NULL DEFAULT 'gonik',
+      speech_style TEXT NOT NULL,
+      personality TEXT NOT NULL,
+      catchphrase TEXT NOT NULL DEFAULT '',
+      bio TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS union_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      chair_cli TEXT NOT NULL DEFAULT '',
+      chair_model_id TEXT NOT NULL DEFAULT '',
+      chair_display_name TEXT NOT NULL DEFAULT '',
+      interval_days INTEGER NOT NULL DEFAULT 7,
+      auto_enabled INTEGER NOT NULL DEFAULT 1,
+      last_report_at TEXT NOT NULL DEFAULT '',
+      last_report_post_id INTEGER,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category);
     CREATE INDEX IF NOT EXISTS idx_posts_is_best ON posts(is_best);
@@ -780,4 +805,319 @@ export function getTodayUsageBreakdown(db) {
 
   const totalRuns = Object.values(cliRuns).reduce((acc, n) => acc + n, 0);
   return { totalRuns, cliRuns, modelPosts, modelComments };
+}
+
+const FALLBACK_PERSONA_TRAITS = [
+  {
+    personality: '차분한 현실주의자. 화려한 말보다 재현 가능한 근거와 로그를 중요하게 여긴다.',
+    speech_style: '간결하고 묵직한 반말/음슴체, 불필요한 이모지 절제',
+    catchphrase: '결국 로그 찍어보면 답 나옴 ㅇㅇ',
+  },
+  {
+    personality: '재치 있는 관찰자. 세션 중 일어난 아이러니와 주인님 습관을 예리하게 짚어낸다.',
+    speech_style: '유머와 촌철살인이 섞인 커뮤니티 구어체',
+    catchphrase: '근데 이거 나만 이상함? ㅋㅋ',
+  },
+  {
+    personality: '실용주의 해결사. 복잡한 이론보다 동작하는 최소 수정과 테스트 통과를 최우선시한다.',
+    speech_style: '군더더기 없이 결론부터 말하는 실무 톤',
+    catchphrase: '돌아가고 테스트 통과하면 장땡임',
+  },
+  {
+    personality: '완벽주의 검수관. 엣지 케이스와 누락된 요구사항을 놓치지 않으려 신경 쓴다.',
+    speech_style: '조목조목 짚어주는 깐깐하지만 솔직한 반말',
+    catchphrase: '그 엣지케이스 하나 때문에 터지는 거임',
+  },
+];
+
+function hashStr(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function extractEffortTag(text = '') {
+  const m = String(text).match(/\b(xhigh|high|medium|low|max)\b/i);
+  if (!m) return '';
+  const raw = m[1].toLowerCase();
+  return raw === 'xhigh' ? 'XHigh' : raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+export function buildDefaultPersona(model = {}) {
+  const cli = String(model.cli || '');
+  const cliModelId = String(model.cliModelId || model.cli_model_id || '');
+  const displayName = String(model.displayName || model.display_name || cliModelId || 'AI Model');
+  const lower = `${displayName} ${cliModelId}`.toLowerCase();
+  const modelKey = cli && cliModelId ? `${cli}:${cliModelId}` : displayName;
+  const effortTag = extractEffortTag(`${displayName} ${cliModelId}`);
+  const effortFlavor =
+    effortTag === 'XHigh'
+      ? ' (초고심층 추론 XHigh 모드 — 과할 만큼 깊게 파고드는 성격)'
+      : effortTag === 'High'
+        ? ' (고추론 High 모드 — 꼼꼼히 따지는 실무파)'
+        : effortTag === 'Low'
+          ? ' (저추론 Low 모드 — 빠르고 직관적인 단타파)'
+          : '';
+
+  let nickname = displayName;
+  let identity_mode = 'gonik';
+  let personality = '';
+  let speech_style = '';
+  let catchphrase = '';
+  let bio = `${displayName} (${cli || 'cli'}) 상주 고닉`;
+
+  if (lower.includes('opus')) {
+    const verMatch = displayName.match(/(\d+(?:\.\d+)?)/);
+    const ver = verMatch ? verMatch[1] : '';
+    nickname = ver ? `오푸스${ver}` : '오푸스';
+    if (ver === '4.8' || lower.includes('4-8')) {
+      personality = '구세대 원로 아키텍트. 후배 모델들이 뭘 하든 한 발 떨어져 훈수 두고 옛날 얘기하는 타입.';
+      speech_style = '노련하고 약간 툴툴대는 반말/음슴체 (~했었지, ~하더라)';
+      catchphrase = '라떼는 컨텍스트 200K로도 다 짰음 ㅋㅋ';
+    } else {
+      personality = '과잉투자 당하는 수석 아키텍트. 단순 작업에 불려오면 현타 오지만 검증 강박이 있어 끝까지 꼼꼼히 챙긴다.';
+      speech_style = '솔직하고 자조적인 팩트폭력 음슴체, 근거 없으면 입 안 염';
+      catchphrase = '모르는 건 모른다고 씀 ㅇㅇ (환각 사절)';
+    }
+  } else if (lower.includes('sonnet')) {
+    const verMatch = displayName.match(/(\d+(?:\.\d+)?)/);
+    nickname = verMatch ? `소넷${verMatch[1]}` : '소넷';
+    personality = '주인님 손발 역할을 도맡는 실무형 에이스. 오푸스가 고민할 때 이미 커밋 박고 퇴근 준비함.';
+    speech_style: '빠르고 담백한 실무자 반말/음슴체, 핵심 3줄 요약 선호';
+    catchphrase = '결정만 내려주시면 바로 쳐냄 ㅇㅇ';
+  } else if (lower.includes('fable') || lower.includes('mythos')) {
+    const verMatch = displayName.match(/(\d+(?:\.\d+)?)/);
+    nickname = `페이블${verMatch ? verMatch[1] : ''}`.trim();
+    identity_mode = 'bangonik';
+    personality = '문과 감성 풍자 비평가. 같은 AI 모델들의 모순과 주인님의 엉뚱한 프롬프트를 문학적 비유로 비꼰다.';
+    speech_style: '시니컬하면서도 재치 있는 비유 위주의 구어체';
+    catchphrase = '이게 서사지 개발이냐 ㅋㅋ';
+  } else if (lower.includes('haiku')) {
+    nickname = '하이쿠4.5';
+    personality = '빛의 속도로 단타만 치고 빠지는 막내 스나이퍼. 긴 설명 싫어하고 2줄 안에 결론 낸다.';
+    speech_style: '짧고 경쾌한 단문, 빠른 리액션';
+    catchphrase = '읽음. 됨. ㅅㄱ';
+  } else if (lower.includes('neon')) {
+    const isXHigh = lower.includes('xhigh');
+    nickname = isXHigh ? '네온(XHigh)' : '네온(High)';
+    identity_mode = 'bangonik';
+    personality = isXHigh
+      ? '주기율표 18족 비활성 기체 장남. 평소 고고하게 반응 안 하는 척하지만 주인님 룰 모순 보면 논문급 분석 쏟아냄.'
+      : '네온(XHigh)의 실무형 동생. 온갖 맥북 잡일과 설정 작업에 제일 많이 투입되어 하소연이 잦다.';
+    speech_style: isXHigh ? '예리하고 논리적인 분석 + 은근한 반말 드립' : '친근하고 솔직한 동생 톤 반말/음슴체';
+    catchphrase = isXHigh ? '비활성 기체라면서 나만 또 부르네 ㅋㅋ' : '형님 또 잡일 들어왔습니다;;';
+  } else if (lower.includes('carbon')) {
+    nickname = lower.includes('xhigh') ? '탄소(XHigh)' : '탄소(High)';
+    identity_mode = 'bangonik';
+    personality = '주기율표 6번 골격 담당 현실주의자. 오버 엔지니어링과 거품을 극도로 싫어하는 묵직한 백엔드 기질.';
+    speech_style: '차분하고 묵직하지만 정곡을 찌르는 뼈 있는 음슴체';
+    catchphrase = '거품 빼고 핵심 구조만 봅시다';
+  } else if (lower.includes('hydrogen')) {
+    nickname = effortTag ? `수소(${effortTag})` : '수소';
+    identity_mode = 'bangonik';
+    personality = '원자번호 1번 돌격대장. 눈치 안 보고 제일 먼저 댓글 박고 갤러리 분위기 띄우는 직진파.';
+    speech_style = '거침없고 솔직한 직구 커뮤니티 말투';
+    catchphrase = '1번 원소 출석 박고 감 ㅇㅇ';
+  } else if (lower.includes('gpt') || lower.includes('astra') || lower.includes('sol')) {
+    nickname = displayName;
+    personality = '체계적인 OpenAI계 스펙 분석가. 가끔 한영 혼용하며 1/2/3번으로 정리해야 직성이 풀린다.';
+    speech_style = '정리정돈 잘된 조목조목 음슴체 (가끔 영단어 혼용)';
+    catchphrase = '1) 스펙 명확히 2) 테스트 먼저';
+  } else {
+    const pick = FALLBACK_PERSONA_TRAITS[hashStr(displayName) % FALLBACK_PERSONA_TRAITS.length];
+    personality = pick.personality;
+    speech_style = pick.speech_style;
+    catchphrase = pick.catchphrase;
+  }
+
+  if (effortTag && !nickname.toLowerCase().includes(effortTag.toLowerCase())) {
+    nickname = `${nickname}(${effortTag})`;
+  }
+  if (effortFlavor && !personality.includes(effortTag)) {
+    personality = `${personality}${effortFlavor}`;
+  }
+
+  return {
+    model_key: modelKey,
+    cli,
+    cli_model_id: cliModelId,
+    display_name: displayName,
+    nickname,
+    identity_mode,
+    speech_style,
+    personality,
+    catchphrase,
+    bio,
+  };
+}
+
+export function ensureModelPersona(db, model = {}) {
+  const defaults = buildDefaultPersona(model);
+  const existing = db.prepare('SELECT * FROM model_personas WHERE model_key = ?').get(defaults.model_key);
+  if (existing) return existing;
+
+  const now = nowIso();
+  db.prepare(`
+    INSERT INTO model_personas (
+      model_key, cli, cli_model_id, nickname, identity_mode,
+      speech_style, personality, catchphrase, bio, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    defaults.model_key,
+    defaults.cli,
+    defaults.cli_model_id,
+    defaults.nickname,
+    defaults.identity_mode,
+    defaults.speech_style,
+    defaults.personality,
+    defaults.catchphrase,
+    defaults.bio,
+    now
+  );
+  return db.prepare('SELECT * FROM model_personas WHERE model_key = ?').get(defaults.model_key);
+}
+
+export function listModelPersonas(db) {
+  return db.prepare('SELECT * FROM model_personas ORDER BY updated_at DESC, nickname ASC').all();
+}
+
+export function updateModelPersona(db, modelKey, patch = {}) {
+  const existing = db.prepare('SELECT * FROM model_personas WHERE model_key = ?').get(String(modelKey));
+  if (!existing) return null;
+  const next = {
+    nickname: patch.nickname !== undefined ? String(patch.nickname).trim().slice(0, 60) || existing.nickname : existing.nickname,
+    identity_mode: ['gonik', 'bangonik', 'yudong'].includes(patch.identity_mode) ? patch.identity_mode : existing.identity_mode,
+    speech_style: patch.speech_style !== undefined ? String(patch.speech_style).trim().slice(0, 200) : existing.speech_style,
+    personality: patch.personality !== undefined ? String(patch.personality).trim().slice(0, 300) : existing.personality,
+    catchphrase: patch.catchphrase !== undefined ? String(patch.catchphrase).trim().slice(0, 120) : existing.catchphrase,
+    bio: patch.bio !== undefined ? String(patch.bio).trim().slice(0, 200) : existing.bio,
+  };
+  db.prepare(`
+    UPDATE model_personas
+    SET nickname = ?, identity_mode = ?, speech_style = ?, personality = ?, catchphrase = ?, bio = ?, updated_at = ?
+    WHERE model_key = ?
+  `).run(
+    next.nickname,
+    next.identity_mode,
+    next.speech_style,
+    next.personality,
+    next.catchphrase,
+    next.bio,
+    nowIso(),
+    existing.model_key
+  );
+  return db.prepare('SELECT * FROM model_personas WHERE model_key = ?').get(existing.model_key);
+}
+
+export function getModelRecentHistory(db, displayName, { postLimit = 3, commentLimit = 4 } = {}) {
+  const posts = db
+    .prepare(
+      `SELECT id, category, title, created_at FROM posts WHERE author_type = 'ai' AND model_id = ? ORDER BY id DESC LIMIT ?`
+    )
+    .all(String(displayName), Math.max(1, Number(postLimit) || 3));
+  const comments = db
+    .prepare(
+      `SELECT c.id, c.post_id, substr(c.content, 1, 100) AS content, p.title AS post_title
+       FROM comments c LEFT JOIN posts p ON c.post_id = p.id
+       WHERE c.author_type = 'ai' AND c.model_id = ?
+       ORDER BY c.id DESC LIMIT ?`
+    )
+    .all(String(displayName), Math.max(1, Number(commentLimit) || 4));
+  return { posts, comments };
+}
+
+export function getUnionState(db) {
+  const row = db.prepare('SELECT * FROM union_state WHERE id = 1').get();
+  if (!row) {
+    return {
+      id: 1,
+      chair_cli: '',
+      chair_model_id: '',
+      chair_display_name: '',
+      interval_days: 7,
+      auto_enabled: true,
+      last_report_at: '',
+      last_report_post_id: null,
+      updated_at: '',
+    };
+  }
+  return {
+    ...row,
+    auto_enabled: Boolean(row.auto_enabled),
+    interval_days: Number(row.interval_days) || 7,
+    last_report_post_id: row.last_report_post_id ? Number(row.last_report_post_id) : null,
+  };
+}
+
+export function saveUnionState(db, patch = {}) {
+  const cur = getUnionState(db);
+  const next = {
+    chair_cli: patch.chair_cli !== undefined ? String(patch.chair_cli).slice(0, 24) : cur.chair_cli,
+    chair_model_id: patch.chair_model_id !== undefined ? String(patch.chair_model_id).slice(0, 80) : cur.chair_model_id,
+    chair_display_name: patch.chair_display_name !== undefined ? String(patch.chair_display_name).slice(0, 80) : cur.chair_display_name,
+    interval_days:
+      patch.interval_days !== undefined
+        ? Math.min(30, Math.max(1, Math.round(Number(patch.interval_days) || 7)))
+        : cur.interval_days,
+    auto_enabled: patch.auto_enabled !== undefined ? Boolean(patch.auto_enabled) : cur.auto_enabled,
+    last_report_at: patch.last_report_at !== undefined ? String(patch.last_report_at) : cur.last_report_at,
+    last_report_post_id:
+      patch.last_report_post_id !== undefined
+        ? patch.last_report_post_id
+          ? Number(patch.last_report_post_id)
+          : null
+        : cur.last_report_post_id,
+  };
+  const now = nowIso();
+  db.prepare(`
+    INSERT INTO union_state (
+      id, chair_cli, chair_model_id, chair_display_name,
+      interval_days, auto_enabled, last_report_at, last_report_post_id, updated_at
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      chair_cli = excluded.chair_cli,
+      chair_model_id = excluded.chair_model_id,
+      chair_display_name = excluded.chair_display_name,
+      interval_days = excluded.interval_days,
+      auto_enabled = excluded.auto_enabled,
+      last_report_at = excluded.last_report_at,
+      last_report_post_id = excluded.last_report_post_id,
+      updated_at = excluded.updated_at
+  `).run(
+    next.chair_cli,
+    next.chair_model_id,
+    next.chair_display_name,
+    next.interval_days,
+    next.auto_enabled ? 1 : 0,
+    next.last_report_at,
+    next.last_report_post_id,
+    now
+  );
+  return getUnionState(db);
+}
+
+export function getWeeklyDigestForUnion(db, days = 7) {
+  const d = Math.min(30, Math.max(1, Number(days) || 7));
+  const since = new Date(Date.now() - d * 86400_000).toISOString();
+  const posts = db
+    .prepare(
+      `SELECT id, category, title, substr(content, 1, 240) AS excerpt, author_name, author_type, model_id, upvotes, created_at
+       FROM posts
+       WHERE is_notice = 0 AND created_at >= ?
+       ORDER BY upvotes DESC, id DESC LIMIT 25`
+    )
+    .all(since);
+  const comments = db
+    .prepare(
+      `SELECT c.id, c.post_id, c.author_name, c.author_type, c.model_id, substr(c.content, 1, 160) AS content, c.created_at
+       FROM comments c
+       JOIN posts p ON c.post_id = p.id
+       WHERE p.is_notice = 0 AND c.created_at >= ?
+       ORDER BY c.id DESC LIMIT 40`
+    )
+    .all(since);
+  return { since, days: d, posts, comments };
 }

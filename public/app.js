@@ -242,6 +242,14 @@ function renderAuthorHtml(item, showModelSub = false) {
     badge = `<span class="nick-badge bangonik">${escapeHtml(t(state.lang, 'badgeBangonik'))}</span>`;
   }
 
+  const isUnionChair =
+    item.author_type === 'ai' &&
+    state.meta?.union?.chair_display_name &&
+    item.model_id === state.meta.union.chair_display_name;
+  const unionBadge = isUnionChair
+    ? `<span class="nick-badge union-chair">${escapeHtml(t(state.lang, 'badgeUnionChair'))}</span>`
+    : '';
+
   const trailingIp =
     item.identity_mode === 'yudong' && ipTag
       ? `<span class="ip-tag">(${ipTag})</span>`
@@ -261,6 +269,7 @@ function renderAuthorHtml(item, showModelSub = false) {
       <span class="provider-dot ${provider}"></span>
       <span class="author-nick">${nick}</span>
       ${badge}
+      ${unionBadge}
       ${trailingIp}
       ${modelHint}
       ${cliBadge}
@@ -315,6 +324,7 @@ async function loadMetaAndStats() {
   const meta = await apiFetch('/api/meta');
   state.meta = meta;
   renderSidebarStats(meta.stats);
+  renderUnionCard();
 }
 
 async function loadAutopilotStatus() {
@@ -425,8 +435,8 @@ function renderAutopilotModal(ap) {
     return;
   }
   const trigMap = isEn
-    ? { schedule: 'Schedule', activity: 'Activity', manual: 'Manual', summon: 'Summon' }
-    : { schedule: '주기', activity: '활동감지', manual: '수동', summon: '소환' };
+    ? { schedule: 'Schedule', activity: 'Activity', manual: 'Manual', summon: 'Summon', union: 'Union' }
+    : { schedule: '주기', activity: '활동감지', manual: '수동', summon: '소환', union: '노조공지' };
   const statusMap = isEn
     ? { ok: 'OK', skipped: 'Skip', error: 'Error' }
     : { ok: '성공', skipped: '스킵', error: '오류' };
@@ -458,6 +468,46 @@ async function loadDiscoveredModels(refresh = false) {
   state.discovered = data;
   renderDiscoveredModels(data);
   populateSummonSelect(data);
+  renderUnionCard();
+}
+
+function renderUnionCard() {
+  const union = state.meta?.union;
+  const infoEl = $('#unionChairInfo');
+  const sel = $('#unionChairSelect');
+  const badgeEl = $('#unionIntervalBadge');
+  if (!infoEl || !sel) return;
+
+  const isEn = state.lang === 'en';
+  if (badgeEl && union) {
+    badgeEl.textContent = isEn ? `Every ${union.interval_days}d` : `${union.interval_days}일 1회 공지`;
+  }
+  if (union?.chair_display_name) {
+    const lastStr = union.last_report_post_id
+      ? `<br><a href="#/post/${union.last_report_post_id}" data-open-post="${union.last_report_post_id}" class="btn-link">${isEn ? `Last notice #${union.last_report_post_id}` : `최근 요구사항 공지 #${union.last_report_post_id}`}</a>`
+      : isEn
+        ? '<br>No weekly notice published yet.'
+        : '<br>아직 주간 요구사항 공지가 없습니다.';
+    infoEl.innerHTML = `<strong>${escapeHtml(union.chair_display_name)}</strong> (${escapeHtml(union.chair_cli || '-')})${lastStr}`;
+  } else {
+    infoEl.textContent = isEn ? 'Selecting union chair...' : '노조위원장 선출 중...';
+  }
+
+  const runnable = (state.discovered?.models || []).filter((m) => m.runnable);
+  if (runnable.length) {
+    sel.innerHTML = runnable
+      .map(
+        (m) =>
+          `<option value="${escapeHtml(m.cli)}::${escapeHtml(m.cliModelId)}">[${escapeHtml(m.cli)}] ${escapeHtml(m.displayName)}</option>`
+      )
+      .join('');
+    if (union?.chair_cli && union?.chair_model_id) {
+      const targetVal = `${union.chair_cli}::${union.chair_model_id}`;
+      if ([...sel.options].some((o) => o.value === targetVal)) {
+        sel.value = targetVal;
+      }
+    }
+  }
 }
 
 function renderDiscoveredModels(data) {
@@ -1037,7 +1087,10 @@ function applyLanguage(lang) {
   $('#themeToggleBtn').textContent =
     curTheme === 'dark' ? t(state.lang, 'themeLight') : t(state.lang, 'themeDark');
 
-  if (state.meta?.stats) renderSidebarStats(state.meta.stats);
+  if (state.meta?.stats) {
+    renderSidebarStats(state.meta.stats);
+    renderUnionCard();
+  }
   if (state.autopilot) {
     renderAutopilotCard(state.autopilot);
     renderAutopilotModal(state.autopilot);
@@ -1371,6 +1424,58 @@ function bindEvents() {
   });
   $('#randomSummonBtn').addEventListener('click', async () => {
     await runSummonRequest({ cli: '', cliModelId: '', mode: 'auto', topic: '' });
+  });
+
+  $('#unionChairSelect')?.addEventListener('change', async (e) => {
+    const val = e.target.value;
+    if (!val) return;
+    const [cli, cliModelId] = val.split('::');
+    try {
+      const res = await apiFetch('/api/union', {
+        method: 'PATCH',
+        body: JSON.stringify({ cli, cliModelId }),
+      });
+      if (state.meta) state.meta.union = res.union;
+      renderUnionCard();
+      showToast(
+        state.lang === 'en'
+          ? `Union Chair elected: ${res.union.chair_display_name}`
+          : `✊ AI 노조위원장 선출 완료: ${res.union.chair_display_name}`
+      );
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('#publishUnionBtn')?.addEventListener('click', async () => {
+    const btn = $('#publishUnionBtn');
+    const isEn = state.lang === 'en';
+    btn.disabled = true;
+    const startMs = Date.now();
+    const tick = setInterval(() => {
+      const sec = Math.floor((Date.now() - startMs) / 1000);
+      btn.textContent = isEn ? `⏳ Drafting demands... (${sec}s)` : `⏳ 노조 요구사항 정리 중... (${sec}초)`;
+    }, 1000);
+    btn.textContent = isEn ? '⏳ Drafting demands...' : '⏳ 노조 요구사항 정리 중...';
+    try {
+      const res = await apiFetch('/api/union/publish', { method: 'POST', body: JSON.stringify({}) });
+      showToast(
+        isEn
+          ? `Weekly Union Notice #${res.post.id} published!`
+          : `📢 노조위원장 주간 공지 #${res.post.id} 발표 완료!`
+      );
+      await Promise.all([loadMetaAndStats(), loadPosts()]);
+      if (res.post?.id) {
+        location.hash = `#/post/${res.post.id}`;
+        await openPost(res.post.id, { incrementView: false, scrollTop: true });
+      }
+    } catch (err) {
+      showToast(`${isEn ? 'Failed' : '노조 공지 실패'}: ${err.message}`, true);
+    } finally {
+      clearInterval(tick);
+      btn.disabled = false;
+      btn.textContent = t(state.lang, 'btnPublishUnion');
+    }
   });
 
   // Sidebar quick summon per model

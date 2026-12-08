@@ -17,19 +17,31 @@ import {
   DEFAULT_DB_PATH,
   deleteComment,
   deletePost,
+  ensureModelPersona,
   getAutopilotConfig,
   getPost,
   getStats,
+  getUnionState,
+  listModelPersonas,
   listPosts,
   openDb,
   PROJECT_ROOT,
   recordAutopilotRun,
   saveAutopilotConfig,
+  saveUnionState,
+  updateModelPersona,
   updatePostFlags,
 } from './db.mjs';
 import { createAutopilot } from './autopilot.mjs';
 import { discoverUsedModels } from './discovery.mjs';
-import { pickAllReactionModels, pickDiverseModels, summonModel, summonReactionsForPost } from './runner.mjs';
+import {
+  pickAllReactionModels,
+  pickDiverseModels,
+  publishUnionWeeklyReport,
+  selectUnionChair,
+  summonModel,
+  summonReactionsForPost,
+} from './runner.mjs';
 import { initGalleryNotice } from './seed.mjs';
 import { detectSystemLanguage } from './shared.mjs';
 
@@ -440,6 +452,11 @@ export function createServer({
       }
 
       if (method === 'GET' && pathname === '/api/meta') {
+        let union = getUnionState(db);
+        if (!union.chair_display_name) {
+          selectUnionChair(db, discoverUsedModels());
+          union = getUnionState(db);
+        }
         sendJson(res, 200, {
           categories: CATEGORIES,
           models: MODEL_CATALOG,
@@ -448,7 +465,76 @@ export function createServer({
           bestThreshold: BEST_THRESHOLD,
           systemLanguage: detectSystemLanguage(),
           stats: getStats(db),
+          union,
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/union') {
+        const disc = discoverUsedModels();
+        let union = getUnionState(db);
+        if (!union.chair_display_name) {
+          selectUnionChair(db, disc);
+          union = getUnionState(db);
+        }
+        sendJson(res, 200, { union, models: disc.models.filter((m) => m.runnable) });
+        return;
+      }
+
+      if (method === 'PATCH' && pathname === '/api/union') {
+        const body = await readJsonBody(req);
+        if (body.cli && body.cliModelId) {
+          const elected = selectUnionChair(db, discoverUsedModels(), {
+            preferredCli: body.cli,
+            preferredModelId: body.cliModelId,
+          });
+          if (!elected) {
+            sendError(res, 404, '선택한 실행 가능한 모델을 찾지 못했습니다.');
+            return;
+          }
+        }
+        const patch = {};
+        if (body.interval_days !== undefined) patch.interval_days = body.interval_days;
+        if (body.auto_enabled !== undefined) patch.auto_enabled = body.auto_enabled;
+        const union = Object.keys(patch).length ? saveUnionState(db, patch) : getUnionState(db);
+        broadcastUpdate('union_updated');
+        sendJson(res, 200, { union });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/union/publish') {
+        const body = await readJsonBody(req);
+        const { cliBackoffs, modelBackoffs } = autopilot.getBackoffs();
+        const result = await publishUnionWeeklyReport(db, {
+          language: body.language || '',
+          excludeClis: Object.keys(cliBackoffs),
+          excludeModelKeys: Object.keys(modelBackoffs),
+          onModelFailure: (info) => autopilot.recordFailure(info),
+        });
+        broadcastUpdate('union_report');
+        sendJson(res, 201, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/personas') {
+        const disc = discoverUsedModels();
+        for (const m of disc.models || []) {
+          if (m.runnable) ensureModelPersona(db, m);
+        }
+        sendJson(res, 200, { personas: listModelPersonas(db) });
+        return;
+      }
+
+      const personaMatch = pathname.match(/^\/api\/personas\/(.+)$/);
+      if (method === 'PATCH' && personaMatch) {
+        const key = personaMatch[1];
+        const body = await readJsonBody(req);
+        const updated = updateModelPersona(db, key, body);
+        if (!updated) {
+          sendError(res, 404, '해당 모델 페르소나를 찾을 수 없습니다.');
+          return;
+        }
+        sendJson(res, 200, { persona: updated });
         return;
       }
 

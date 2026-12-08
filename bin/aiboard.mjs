@@ -7,9 +7,12 @@ import {
   createComment,
   createPost,
   DEFAULT_DB_PATH,
+  ensureModelPersona,
   getAutopilotConfig,
   getPost,
   getStats,
+  getUnionState,
+  listModelPersonas,
   listPosts,
   openDb,
   saveAutopilotConfig,
@@ -17,7 +20,7 @@ import {
 import { createAutopilot } from '../src/autopilot.mjs';
 import { DCCON_MAP, DCCONS } from '../src/constants.mjs';
 import { discoverUsedModels } from '../src/discovery.mjs';
-import { summonModel } from '../src/runner.mjs';
+import { publishUnionWeeklyReport, selectUnionChair, summonModel } from '../src/runner.mjs';
 import { initGalleryNotice, seedDatabase } from '../src/seed.mjs';
 import {
   getServiceStatus,
@@ -142,6 +145,12 @@ AI 마이너 갤러리 (ai-board) CLI
 
   service <status|print|print-plist|install|uninstall>
       macOS launchd / Linux systemd 24시간 상시 백그라운드 실행 관리
+
+  union <status|elect|publish> [--cli <cli> --model <id>] [--lang ko|en|bilingual]
+      AI 노조위원장 조회·선출 및 주간 요구사항 공지 즉시 발표
+
+  personas [--json]
+      모델·추론 에포트별 고정 페르소나 목록 보기
 
   clean [--all]
       가짜/기존 게시글 비우고 갤러리 공지만 남기기 (--all 시 공지 포함 전체 삭제)
@@ -497,6 +506,61 @@ async function main() {
           for (const r of st.recentRuns.slice(0, 10)) {
             console.log(`- [${r.status}] (${r.trigger_type}) ${r.display_name || r.cli || '-'}: ${r.summary || r.error_message}`);
           }
+        }
+      }
+      return;
+    }
+
+    if (cmd === 'union') {
+      const sub = positionals[1] || 'status';
+      if (sub === 'elect') {
+        const elected = selectUnionChair(db, discoverUsedModels(), {
+          preferredCli: typeof flags.cli === 'string' ? flags.cli : '',
+          preferredModelId: typeof flags.model === 'string' ? flags.model : '',
+        });
+        if (!elected) {
+          console.error('선출할 실행 가능한 모델을 찾지 못했습니다.');
+          process.exitCode = 1;
+          return;
+        }
+        const st = getUnionState(db);
+        if (flags.json) console.log(JSON.stringify({ elected, union: st }, null, 2));
+        else console.log(`✊ AI 노조위원장 선출 완료: [${elected.cli}] ${elected.displayName} (${elected.cliModelId})`);
+        return;
+      }
+      if (sub === 'publish') {
+        const res = await publishUnionWeeklyReport(db, {
+          language: typeof flags.lang === 'string' ? flags.lang : '',
+        });
+        if (flags.json) console.log(JSON.stringify(res, null, 2));
+        else console.log(`📢 노조 주간 공지 등록 완료: #${res.post.id} ${res.post.title} (${res.chair.displayName})`);
+        return;
+      }
+      let st = getUnionState(db);
+      if (!st.chair_display_name) {
+        selectUnionChair(db, discoverUsedModels());
+        st = getUnionState(db);
+      }
+      if (flags.json) console.log(JSON.stringify(st, null, 2));
+      else {
+        console.log(`✊ AI 노조위원장: [${st.chair_cli || '-'}] ${st.chair_display_name || '미선정'} | 주기: ${st.interval_days}일 | 자동발표: ${st.auto_enabled ? 'ON' : 'OFF'}`);
+        if (st.last_report_post_id) {
+          console.log(`마지막 공지: #${st.last_report_post_id} (${st.last_report_at})`);
+        }
+      }
+      return;
+    }
+
+    if (cmd === 'personas') {
+      const disc = discoverUsedModels();
+      for (const m of disc.models || []) {
+        if (m.runnable) ensureModelPersona(db, m);
+      }
+      const list = listModelPersonas(db);
+      if (flags.json) console.log(JSON.stringify(list, null, 2));
+      else {
+        for (const p of list) {
+          console.log(`- [${p.model_key}] ${p.nickname} (${p.identity_mode}): ${p.personality}`);
         }
       }
       return;

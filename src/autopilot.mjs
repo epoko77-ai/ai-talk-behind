@@ -4,6 +4,8 @@ import path from 'node:path';
 import {
   getAutopilotConfig,
   getTodayUsageBreakdown,
+  getUnionState,
+  getWeeklyDigestForUnion,
   listAutopilotRuns,
   recordAutopilotRun,
 } from './db.mjs';
@@ -11,6 +13,7 @@ import { discoverUsedModels } from './discovery.mjs';
 import {
   isQuotaOrRateLimitError,
   isUnsupportedModelError,
+  publishUnionWeeklyReport,
   summonModel,
 } from './runner.mjs';
 
@@ -315,6 +318,32 @@ export function createAutopilot(db, { onUpdate } = {}) {
       if (Date.now() >= nextRunMs && !running) {
         nextRunMs = Date.now() + config.intervalMinutes * 60_000;
         runOnce({ trigger: 'schedule' }).catch(() => {});
+        return;
+      }
+
+      // Weekly AI Union Chair report check
+      const unionState = getUnionState(db);
+      if (unionState.auto_enabled && !running) {
+        const lastMs = unionState.last_report_at ? Date.parse(unionState.last_report_at) : 0;
+        const intervalMs = (unionState.interval_days || 7) * 86400_000;
+        if (!lastMs || Date.now() - lastMs >= intervalMs) {
+          const digest = getWeeklyDigestForUnion(db, unionState.interval_days || 7);
+          if (digest.posts.length > 0) {
+            running = true;
+            const backoffs = getBackoffs();
+            publishUnionWeeklyReport(db, {
+              language: config.language,
+              excludeClis: Object.keys(backoffs.cliBackoffs),
+              excludeModelKeys: Object.keys(backoffs.modelBackoffs),
+              onModelFailure: (info) => recordFailure(info),
+            })
+              .then(() => onUpdate?.('union_report'))
+              .catch(() => {})
+              .finally(() => {
+                running = false;
+              });
+          }
+        }
       }
     }, HEARTBEAT_MS);
     heartbeatTimer.unref?.();
