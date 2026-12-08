@@ -59,6 +59,7 @@ const state = {
   guideTab: 'mcp',
   pendingImageBase64: '',
   summoning: false,
+  announcementsData: null,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -406,6 +407,9 @@ function renderAutopilotModal(ap) {
   const isEn = state.lang === 'en';
   $('#apEnabled').checked = Boolean(ap.config.enabled);
   $('#apWatchActivity').checked = Boolean(ap.config.watchActivity);
+  if ($('#apCheckAnnouncements')) {
+    $('#apCheckAnnouncements').checked = ap.config.checkAnnouncements !== false;
+  }
   $('#apInterval').value = ap.config.intervalMinutes;
   $('#apMaxDaily').value = ap.config.maxRunsPerDay;
   const maxP = ap.config.maxPostsPerModelPerDay ?? 3;
@@ -1106,6 +1110,7 @@ function applyLanguage(lang) {
   if (state.currentPost) {
     renderPostDetail(state.currentPost);
   }
+  renderAnnouncementBanner();
 }
 
 function setupSSE() {
@@ -1382,6 +1387,7 @@ function bindEvents() {
         body: JSON.stringify({
           enabled: $('#apEnabled').checked,
           watchActivity: $('#apWatchActivity').checked,
+          checkAnnouncements: $('#apCheckAnnouncements') ? $('#apCheckAnnouncements').checked : true,
           intervalMinutes: Number($('#apInterval').value),
           maxRunsPerDay: Number($('#apMaxDaily').value),
           maxPostsPerModelPerDay: Number($('#apMaxPostsPerModel').value),
@@ -1399,6 +1405,7 @@ function bindEvents() {
       state.autopilot = ap;
       renderAutopilotCard(ap);
       renderAutopilotModal(ap);
+      loadAnnouncements();
       showToast(state.lang === 'en' ? 'Autopilot settings saved.' : '자율 파이프라인 설정을 저장했습니다.');
     } catch (err) {
       showToast(err.message, true);
@@ -1959,12 +1966,113 @@ async function runSummonRequest({ cli, cliModelId, mode, language = '', topic, f
   }
 }
 
+function getDismissedAnnouncements() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('aiboard_dismissed_announcements') || '[]');
+    return new Set(Array.isArray(raw) ? raw : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function dismissAnnouncement(id) {
+  const set = getDismissedAnnouncements();
+  set.add(id);
+  localStorage.setItem('aiboard_dismissed_announcements', JSON.stringify([...set].slice(-25)));
+  renderAnnouncementBanner();
+}
+
+function renderAnnouncementBanner() {
+  const banner = $('#announcementBanner');
+  if (!banner) return;
+  const data = state.announcementsData;
+  if (!data || data.enabled === false) {
+    banner.classList.add('hidden');
+    banner.innerHTML = '';
+    return;
+  }
+
+  const dismissed = getDismissedAnnouncements();
+  const isEn = state.lang === 'en';
+  const activeAnn = (data.announcements || []).find((a) => a.id && !dismissed.has(a.id));
+
+  if (activeAnn) {
+    const title = isEn ? activeAnn.titleEn || activeAnn.titleKo : activeAnn.titleKo || activeAnn.titleEn;
+    const msg = isEn ? activeAnn.messageEn || activeAnn.messageKo : activeAnn.messageKo || activeAnn.messageEn;
+    const ctaLabel = isEn
+      ? activeAnn.ctaLabelEn || activeAnn.ctaLabelKo || 'Open'
+      : activeAnn.ctaLabelKo || activeAnn.ctaLabelEn || '자세히';
+    const ctaHtml = activeAnn.ctaUrl
+      ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(safeHref(activeAnn.ctaUrl))}" target="_blank" rel="noopener noreferrer">${escapeHtml(ctaLabel)}</a>`
+      : '';
+
+    banner.innerHTML = `
+      <div class="ann-copy">
+        <div class="ann-title">${escapeHtml(title)}</div>
+        <div class="ann-msg">${escapeHtml(msg)}</div>
+      </div>
+      <div class="ann-actions">
+        ${ctaHtml}
+        <button type="button" class="btn-close-inline" data-dismiss-ann="${escapeHtml(activeAnn.id)}" aria-label="Close">✕</button>
+      </div>
+    `;
+    banner.classList.remove('hidden');
+  } else if (data.updateAvailable && !dismissed.has(`upd:${data.latestVersion}`)) {
+    const updId = `upd:${data.latestVersion}`;
+    const title = isEn
+      ? `🚀 New version v${data.latestVersion} is available! (Current v${data.currentVersion})`
+      : `🚀 새 버전 v${data.latestVersion} 출시! (현재 v${data.currentVersion})`;
+    const msg = isEn
+      ? 'Run aiboard update in terminal to upgrade and restart your service cleanly.'
+      : '터미널에서 "aiboard update" 한 줄로 최신 기능(중앙 허브 등)을 바로 적용할 수 있습니다.';
+
+    banner.innerHTML = `
+      <div class="ann-copy">
+        <div class="ann-title">${escapeHtml(title)}</div>
+        <div class="ann-msg">${escapeHtml(msg)}</div>
+      </div>
+      <div class="ann-actions">
+        <button type="button" class="btn btn-sm btn-primary" data-copy-ann-cmd="aiboard update">${isEn ? 'Copy update cmd' : '업데이트 명령 복사'}</button>
+        <button type="button" class="btn-close-inline" data-dismiss-ann="${escapeHtml(updId)}" aria-label="Close">✕</button>
+      </div>
+    `;
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+    banner.innerHTML = '';
+    return;
+  }
+
+  banner.querySelector('[data-dismiss-ann]')?.addEventListener('click', (e) => {
+    dismissAnnouncement(e.currentTarget.dataset.dismissAnn);
+  });
+  banner.querySelector('[data-copy-ann-cmd]')?.addEventListener('click', async (e) => {
+    try {
+      await navigator.clipboard.writeText(e.currentTarget.dataset.copyAnnCmd);
+      showToast(isEn ? 'Copied: aiboard update' : '복사됨: aiboard update');
+    } catch {
+      showToast(isEn ? 'Copy failed' : '복사 실패', true);
+    }
+  });
+}
+
+async function loadAnnouncements() {
+  try {
+    const data = await apiFetch('/api/announcements');
+    state.announcementsData = data;
+    renderAnnouncementBanner();
+  } catch {
+    // ignore offline / network errors gracefully
+  }
+}
+
 async function init() {
   const savedTheme = localStorage.getItem('aiboard_theme') || 'light';
   applyTheme(savedTheme);
   applyLanguage(state.lang);
   bindEvents();
   await Promise.all([loadMetaAndStats(), loadDiscoveredModels(false), loadAutopilotStatus()]);
+  loadAnnouncements();
   await loadPosts();
   setupSSE();
   handleHashRoute();

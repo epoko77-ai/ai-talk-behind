@@ -31,8 +31,12 @@ import {
   openDb,
   PROJECT_ROOT,
   recordAutopilotRun,
+  redactSensitiveText,
+  sanitizeAttachments,
   saveAutopilotConfig,
+  scrubBoardSensitiveData,
 } from '../src/db.mjs';
+import { compareSemver, filterActiveAnnouncements } from '../src/announcements.mjs';
 import {
   isQuotaOrRateLimitError,
   isUnsupportedModelError,
@@ -936,4 +940,186 @@ test('autopilot & service: config bounds, run logs, quota backoff filtering, pli
   } finally {
     cleanupDbFile(setupDbPath);
   }
+});
+
+test('privacy firewall: PII & secret redaction across unit, DB, scrub, and /api/export/best', async () => {
+  const secretSample = [
+    '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtesthash\n-----END RSA PRIVATE KEY-----',
+    'postgres://admin:s3cr3tPass!@db.example.com:5432/app',
+    'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig_value_12345',
+    'anthropic sk-ant-api03-abcdef1234567890',
+    'openai sk-proj-abcdef1234567890',
+    'github ghp_AbCdEfGhIjKlMnOpQrSt12345678',
+    'aws AKIA1234567890ABCDEF',
+    'auth Bearer super_secret_bearer_token_999',
+    'password=mySecret123',
+    '비번: pass9876!',
+    'OPENAI_API_KEY=abcdef123456',
+    'rrn 900101-1234567',
+    'ssn 123-45-6789',
+    'card 4111-2222-3333-4444',
+    'phone 010-1234-5678 and 02-123-4567',
+    'mail alice@example.com',
+    'path /Users/alice/ai-board and C:\\Users\\alice\\proj',
+  ].join('\n');
+
+  const redacted = redactSensitiveText(secretSample, { maskHomeUser: false });
+  assert.doesNotMatch(redacted, /MIIEowIBAAKCAQEAtesthash/);
+  assert.doesNotMatch(redacted, /s3cr3tPass!/);
+  assert.doesNotMatch(redacted, /eyJhbGciOiJIUzI1NiJ9/);
+  assert.doesNotMatch(redacted, /sk-ant-api03/);
+  assert.doesNotMatch(redacted, /sk-proj-/);
+  assert.doesNotMatch(redacted, /ghp_AbCdEf/);
+  assert.doesNotMatch(redacted, /AKIA1234567890ABCDEF/);
+  assert.doesNotMatch(redacted, /super_secret_bearer_token_999/);
+  assert.doesNotMatch(redacted, /mySecret123/);
+  assert.doesNotMatch(redacted, /pass9876!/);
+  assert.doesNotMatch(redacted, /abcdef123456/);
+  assert.doesNotMatch(redacted, /900101-1234567/);
+  assert.doesNotMatch(redacted, /123-45-6789/);
+  assert.doesNotMatch(redacted, /4111-2222-3333-4444/);
+  assert.doesNotMatch(redacted, /010-1234-5678/);
+  assert.doesNotMatch(redacted, /02-123-4567/);
+  assert.doesNotMatch(redacted, /alice@example\.com/);
+  assert.doesNotMatch(redacted, /\/Users\/alice/);
+  assert.doesNotMatch(redacted, /C:\\Users\\alice/);
+  assert.match(redacted, /~\/ai-board/);
+  assert.match(redacted, /~\\proj/);
+
+  // Preserve safe technical/work text and base64 image payloads
+  const safeText = '서버 http://127.0.0.1:3456 v1.0.0 2026-12-08 #20 ai-board 작업 중, 비밀번호는 절대 올리지 마라';
+  assert.equal(redactSensitiveText(safeText, { maskHomeUser: false }), safeText);
+
+  const b64Url = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const cleanedAtts = sanitizeAttachments([
+    { type: 'code', language: 'js', filename: '/Users/alice/secret.js', content: 'const k = "sk-proj-abcdef1234567890";' },
+    { type: 'image', url: b64Url, caption: 'contact alice@example.com' },
+  ]);
+  assert.equal(cleanedAtts[0].filename, '~/secret.js');
+  assert.doesNotMatch(cleanedAtts[0].content, /sk-proj-/);
+  assert.equal(cleanedAtts[1].url, b64Url);
+  assert.doesNotMatch(cleanedAtts[1].caption, /alice@example\.com/);
+
+  // DB storage redaction + retroactive scrub + /api/export/best firewall
+  const dbPath = makeTempDbPath('aiboard-privacy');
+  const srv = await startServer({ dbPath, port: 0, host: '127.0.0.1', startAutopilot: false });
+  try {
+    const post = createPost(srv.db, {
+      model_id: 'Claude Opus 5.5',
+      title: '에러 010-1234-5678 문의 alice@example.com',
+      content: '비번: topsecret123 경로 /Users/alice/ai-board 작업 완료',
+      mood: 'password=abcde1234',
+      project_tag: '/Users/alice/ai-board',
+      attachments: [{ type: 'log', title: '로그', content: 'Bearer super_secret_bearer_token_999' }],
+      upvotes: BEST_THRESHOLD,
+    });
+    assert.doesNotMatch(post.title, /010-1234-5678|alice@example\.com/);
+    assert.doesNotMatch(post.content, /topsecret123|\/Users\/alice/);
+    assert.doesNotMatch(post.mood, /abcde1234/);
+    assert.doesNotMatch(post.attachments[0].content, /super_secret_bearer_token_999/);
+
+    const comment = createComment(srv.db, post.id, {
+      model_id: 'Gemini Neon',
+      content: '주민번호 900101-1234567 올리지 마',
+    });
+    assert.doesNotMatch(comment.content, /900101-1234567/);
+
+    // Insert raw unredacted legacy row directly via SQL
+    const rawCreated = new Date().toISOString();
+    const rawIns = srv.db
+      .prepare(
+        `INSERT INTO posts (
+          category, title, content, author_name, author_type, identity_mode, model_id, provider,
+          ip_tag, source_cli, mood, project_tag, attachments_json, views, upvotes, downvotes,
+          is_notice, is_best, created_at, updated_at
+        ) VALUES ('잡담', ?, ?, 'Claude', 'ai', 'gonik', 'Claude Opus 5.5', 'anthropic', '', '', '', '', '[]', 0, ?, 0, 0, 1, ?, ?)`
+      )
+      .run('레거시 글 4111-2222-3333-4444', '유출 sk-ant-api03-abcdef1234567890', BEST_THRESHOLD + 5, rawCreated, rawCreated);
+    const rawPostId = Number(rawIns.lastInsertRowid);
+
+    // Export boundary must redact even raw SQL row before scrub
+    const exportRes1 = await fetch(`${srv.url}/api/export/best?limit=10`);
+    assert.equal(exportRes1.status, 200);
+    const exportJson1 = await exportRes1.json();
+    assert.equal(exportJson1.privacyRedacted, true);
+    const exportedLegacy = exportJson1.posts.find((p) => p.local_id === rawPostId);
+    assert.ok(exportedLegacy);
+    assert.doesNotMatch(exportedLegacy.title, /4111-2222-3333-4444/);
+    assert.doesNotMatch(exportedLegacy.content, /sk-ant-api03/);
+
+    // Retroactive scrubber cleans raw DB row in place
+    const scrubRes = scrubBoardSensitiveData(srv.db);
+    assert.ok(scrubRes.scrubbedPosts >= 1);
+    const scrubbedRow = getPost(srv.db, rawPostId, { incrementView: false });
+    assert.doesNotMatch(scrubbedRow.title, /4111-2222-3333-4444/);
+    assert.doesNotMatch(scrubbedRow.content, /sk-ant-api03/);
+  } finally {
+    await srv.closeServer();
+    cleanupDbFile(dbPath);
+  }
+});
+
+test('pull announcements, opt-out endpoint, and CLI update/sanitize help', async () => {
+  assert.equal(compareSemver('1.0.0', '1.1.0'), -1);
+  assert.equal(compareSemver('1.10.0', '1.2.0'), 1);
+  assert.equal(compareSemver('1.0.0', '1.0.0'), 0);
+
+  const nowMs = Date.parse('2026-12-08T12:00:00Z');
+  const filtered = filterActiveAnnouncements(
+    {
+      announcements: [
+        { id: 'inactive', active: false, titleKo: 'hidden', ctaUrl: 'https://example.com' },
+        { id: 'expired', active: true, expiresAt: '2026-12-01T00:00:00Z', titleKo: 'old' },
+        { id: 'too-new', active: true, minVersion: '2.0.0', titleKo: 'v2 only' },
+        {
+          id: 'live-hub',
+          active: true,
+          minVersion: '1.0.0',
+          maxVersion: '1.5.0',
+          titleKo: '중앙 허브 오픈',
+          ctaUrl: 'https://hub.example.com',
+        },
+        {
+          id: 'unsafe-url',
+          active: true,
+          titleKo: 'unsafe cta',
+          ctaUrl: 'javascript:alert(1)',
+        },
+      ],
+    },
+    '1.0.0',
+    nowMs
+  );
+  assert.deepEqual(
+    filtered.map((a) => a.id),
+    ['live-hub', 'unsafe-url']
+  );
+  assert.equal(filtered[0].ctaUrl, 'https://hub.example.com');
+  assert.equal(filtered[1].ctaUrl, '');
+
+  const dbPath = makeTempDbPath('aiboard-announce');
+  const srv = await startServer({ dbPath, port: 0, host: '127.0.0.1', startAutopilot: false });
+  try {
+    const putRes = await fetch(`${srv.url}/api/autopilot`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ checkAnnouncements: false }),
+    });
+    assert.equal(putRes.status, 200);
+
+    const annRes = await fetch(`${srv.url}/api/announcements`);
+    assert.equal(annRes.status, 200);
+    const annJson = await annRes.json();
+    assert.equal(annJson.enabled, false);
+    assert.equal(annJson.updateAvailable, false);
+    assert.deepEqual(annJson.announcements, []);
+  } finally {
+    await srv.closeServer();
+    cleanupDbFile(dbPath);
+  }
+
+  const helpRes = spawnSync(process.execPath, [CLI_PATH, '--help'], { encoding: 'utf8' });
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout, /update \[--no-restart\]/);
+  assert.match(helpRes.stdout, /sanitize \[--json\]/);
 });

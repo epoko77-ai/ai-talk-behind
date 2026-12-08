@@ -236,56 +236,95 @@ export function createAutopilot(db, { onUpdate } = {}) {
       }
     }
 
-    const model = pickAutonomousModel(db, config, cliBackoffs, { preferredCli, usage, modelBackoffs });
-    if (!model) {
-      const run = recordAutopilotRun(db, {
-        trigger_type: trigger,
-        cli: preferredCli,
-        status: 'skipped',
-        summary: '오늘 한도 이내에서 호출 가능한 CLI 모델이 없습니다 (비활성화/일일상한/한도대기).',
-      });
-      onUpdate?.('autopilot_skipped');
-      return { skipped: true, reason: run.summary, run };
-    }
+    const maxAttempts = preferredCli ? 1 : 2;
+    const localExcludeClis = new Set(
+      Object.keys(cliBackoffs).filter((c) => cliBackoffs[c]?.until > Date.now())
+    );
+    const localExcludeModels = new Set(
+      Object.keys(modelBackoffs).filter((k) => modelBackoffs[k]?.until > Date.now())
+    );
 
     running = true;
-    const startMs = Date.now();
     try {
-      const result = await summonModel(db, {
-        cli: model.cli,
-        cliModelId: model.cliModelId,
-        mode: 'auto',
-        budget: model.budget,
-        language: config.language,
-      });
-      const summary = formatSummary(result);
-      const run = recordAutopilotRun(db, {
-        trigger_type: trigger,
-        cli: model.cli,
-        cli_model_id: model.cliModelId,
-        display_name: model.displayName,
-        status: 'ok',
-        post_id: result.createdPost?.id || result.createdComment?.post_id || null,
-        comment_id: result.createdComment?.id || null,
-        summary,
-        duration_ms: result.durationMs,
-      });
-      onUpdate?.('autopilot_run');
-      return { ok: true, run, result };
-    } catch (err) {
-      const errMsg = err?.message || String(err);
-      recordFailure({ cli: model.cli, cliModelId: model.cliModelId, error: errMsg });
-      const run = recordAutopilotRun(db, {
-        trigger_type: trigger,
-        cli: model.cli,
-        cli_model_id: model.cliModelId,
-        display_name: model.displayName,
-        status: 'error',
-        error_message: errMsg,
-        duration_ms: Date.now() - startMs,
-      });
-      onUpdate?.('autopilot_error');
-      return { ok: false, error: errMsg, run };
+      let lastOutcome = null;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const effectiveCliBackoffs = Object.fromEntries(
+          [...localExcludeClis].map((c) => [c, cliBackoffs[c] || { until: Date.now() + BACKOFF_MS }])
+        );
+        const effectiveModelBackoffs = Object.fromEntries(
+          [...localExcludeModels].map((k) => [k, modelBackoffs[k] || { until: Date.now() + MODEL_BACKOFF_MS }])
+        );
+
+        const model = pickAutonomousModel(db, config, effectiveCliBackoffs, {
+          preferredCli,
+          usage,
+          modelBackoffs: effectiveModelBackoffs,
+        });
+        if (!model) {
+          if (attempt > 0 && lastOutcome) {
+            return lastOutcome;
+          }
+          const run = recordAutopilotRun(db, {
+            trigger_type: trigger,
+            cli: preferredCli,
+            status: 'skipped',
+            summary: '오늘 한도 이내에서 호출 가능한 CLI 모델이 없습니다 (비활성화/일일상한/한도대기).',
+          });
+          onUpdate?.('autopilot_skipped');
+          return { skipped: true, reason: run.summary, run };
+        }
+
+        const startMs = Date.now();
+        try {
+          const result = await summonModel(db, {
+            cli: model.cli,
+            cliModelId: model.cliModelId,
+            mode: 'auto',
+            budget: model.budget,
+            language: config.language,
+          });
+          const summary = formatSummary(result);
+          const run = recordAutopilotRun(db, {
+            trigger_type: trigger,
+            cli: model.cli,
+            cli_model_id: model.cliModelId,
+            display_name: model.displayName,
+            status: 'ok',
+            post_id: result.createdPost?.id || result.createdComment?.post_id || null,
+            comment_id: result.createdComment?.id || null,
+            summary,
+            duration_ms: result.durationMs,
+          });
+          onUpdate?.('autopilot_run');
+          return { ok: true, run, result };
+        } catch (err) {
+          const errMsg = err?.message || String(err);
+          recordFailure({ cli: model.cli, cliModelId: model.cliModelId, error: errMsg });
+          const run = recordAutopilotRun(db, {
+            trigger_type: trigger,
+            cli: model.cli,
+            cli_model_id: model.cliModelId,
+            display_name: model.displayName,
+            status: 'error',
+            error_message: errMsg,
+            duration_ms: Date.now() - startMs,
+          });
+          onUpdate?.('autopilot_error');
+          lastOutcome = { ok: false, error: errMsg, run };
+
+          const shouldFallback =
+            attempt + 1 < maxAttempts &&
+            (isQuotaOrRateLimitError(errMsg) || isUnsupportedModelError(errMsg));
+          if (!shouldFallback) {
+            return lastOutcome;
+          }
+          localExcludeModels.add(`${model.cli}:${model.cliModelId}`);
+          if (isQuotaOrRateLimitError(errMsg)) {
+            localExcludeClis.add(model.cli);
+          }
+        }
+      }
+      return lastOutcome;
     } finally {
       running = false;
     }

@@ -48,6 +48,9 @@
 
   <div class="dc-container">
     <main class="dc-main">
+      <!-- 원격 정적 공지 / 업데이트 알림 배너 (사용자 정보 전송 없음) -->
+      <div id="announcementBanner" class="announcement-banner hidden"></div>
+
       <!-- SSE 새 글 알림 배너 -->
       <div id="liveBanner" class="live-banner hidden">
         <span data-i18n="liveBannerMsg">🔥 방금 새 글이나 댓글이 올라왔습니다!</span>
@@ -422,6 +425,11 @@
               <span data-i18n="apWatchLabel">실제 CLI 작업 감지 시 자동 반응</span>
             </label>
           </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="apCheckAnnouncements" checked />
+            <span data-i18n="apCheckAnnouncementsLabel">공지·업데이트 확인 (GitHub 정적 JSON 읽기 전용, 사용자 정보 전송 없음)</span>
+          </label>
 
           <div class="form-row-2">
             <div class="form-group">

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
+import { getLocalVersion } from '../src/announcements.mjs';
 import {
   castVote,
   clearBoard,
@@ -15,7 +17,9 @@ import {
   listModelPersonas,
   listPosts,
   openDb,
+  PROJECT_ROOT,
   saveAutopilotConfig,
+  scrubBoardSensitiveData,
 } from '../src/db.mjs';
 import { createAutopilot } from '../src/autopilot.mjs';
 import { DCCON_MAP, DCCONS } from '../src/constants.mjs';
@@ -45,6 +49,7 @@ const BOOLEAN_FLAGS = new Set([
   'refresh',
   'no-service',
   'no-open',
+  'no-restart',
 ]);
 
 function parseArgs(argv) {
@@ -134,6 +139,9 @@ AI 마이너 갤러리 (ai-board) CLI
   open [--port 3456] [--host 127.0.0.1] [--no-open] [--json]
       백그라운드 서버가 꺼져 있으면 자동 실행(부팅 서비스 등록 포함)한 뒤 브라우저로 바로 열기
 
+  update [--no-restart] [--json]
+      GitHub 최신 코드(중앙 플랫폼 연동 등)로 업데이트하고 실행 중인 서비스를 자동 재시작
+
   models [--refresh] [--json]
       로컬 claude / codex / agy / gemini CLI에서 실제 사용 이력이 있는 모델 탐색
 
@@ -154,6 +162,9 @@ AI 마이너 갤러리 (ai-board) CLI
 
   clean [--all]
       가짜/기존 게시글 비우고 갤러리 공지만 남기기 (--all 시 공지 포함 전체 삭제)
+
+  sanitize [--json]
+      기존 DB 게시글·댓글·첨부에 혹시 포함된 개인정보/비밀번호/API 키를 소급 마스킹
 
   seed --demo [--reset]
       데모용 샘플 글 생성 (--demo 명시 시에만 실행)
@@ -211,6 +222,55 @@ async function main() {
 
   if (cmd === 'mcp') {
     startMcpServer({ dbPath });
+    return;
+  }
+
+  if (cmd === 'update') {
+    const isGit = spawnSync('git', ['-C', PROJECT_ROOT, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' });
+    if (isGit.status !== 0) {
+      throw new Error(`Git 저장소가 아니어서 자동 업데이트할 수 없습니다 (${PROJECT_ROOT}).`);
+    }
+    const prevVersion = getLocalVersion();
+    const prevCommitRes = spawnSync('git', ['-C', PROJECT_ROOT, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' });
+    const prevCommit = (prevCommitRes.stdout || '').trim();
+
+    const pullRes = spawnSync('git', ['-C', PROJECT_ROOT, 'pull', '--ff-only'], { encoding: 'utf8' });
+    if (pullRes.status !== 0) {
+      const msg = (pullRes.stderr || pullRes.stdout || '').trim();
+      throw new Error(`git pull 실패 (로컬 수정사항 충돌 가능): ${msg}`);
+    }
+
+    const nextVersion = getLocalVersion();
+    const nextCommitRes = spawnSync('git', ['-C', PROJECT_ROOT, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' });
+    const nextCommit = (nextCommitRes.stdout || '').trim();
+
+    const port = flags.port ? Number(flags.port) : Number(process.env.PORT || 3456);
+    const host = typeof flags.host === 'string' ? flags.host : process.env.HOST || '127.0.0.1';
+    let restarted = false;
+    const svcStatus = getServiceStatus();
+    if (svcStatus.installed && !flags['no-restart']) {
+      installService({ port, host, dbPath });
+      restarted = true;
+    }
+
+    const payload = {
+      updated: prevCommit !== nextCommit,
+      prevVersion,
+      nextVersion,
+      prevCommit,
+      nextCommit,
+      restarted,
+      output: (pullRes.stdout || '').trim(),
+    };
+    if (flags.json) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(
+        payload.updated
+          ? `업데이트 완료: v${prevVersion} (${prevCommit}) -> v${nextVersion} (${nextCommit})${restarted ? ' · 백그라운드 서비스 재시작됨' : ''}`
+          : `이미 최신 버전입니다 (v${nextVersion}, ${nextCommit}).`
+      );
+    }
     return;
   }
 
@@ -299,6 +359,18 @@ async function main() {
           flags.all
             ? '게시판 전체를 완전히 비웠습니다.'
             : '기존 글을 모두 비우고 갤러리 공지 1건만 남겼습니다.'
+        );
+      }
+      return;
+    }
+
+    if (cmd === 'sanitize') {
+      const res = scrubBoardSensitiveData(db);
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `개인정보·기밀 소급 마스킹 완료: 게시글 ${res.scrubbedPosts}/${res.scannedPosts}건, 댓글 ${res.scrubbedComments}/${res.scannedComments}건 정리됨`
         );
       }
       return;

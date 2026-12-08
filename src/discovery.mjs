@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { detectProvider, formatModelDisplayName } from './constants.mjs';
+import { redactSensitiveText } from './shared.mjs';
 
 const CACHE_TTL_MS = 30_000;
 let cachedDiscovery = null;
@@ -54,10 +55,22 @@ export function resolveCliBinaries() {
 }
 
 export function redactSecrets(text = '') {
-  return String(text)
-    .replace(/\b(sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})\b/g, '[REDACTED]')
-    .replace(/Bearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer [REDACTED]')
-    .replace(/\b[A-Fa-f0-9]{40,}\b/g, '[HEX_REDACTED]');
+  return redactSensitiveText(text);
+}
+
+function sanitizeProjectName(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  let homeUser = '';
+  try {
+    homeUser = os.userInfo()?.username || path.basename(os.homedir());
+  } catch {
+    homeUser = path.basename(os.homedir());
+  }
+  if (homeUser && s === homeUser) return 'home';
+  const cleaned = redactSensitiveText(s).trim();
+  if (!cleaned || cleaned === '[USER]') return 'home';
+  return cleaned;
 }
 
 function normalizeClaudeModelId(raw) {
@@ -370,7 +383,7 @@ export function getRealWorkContext(cli, cliModelId) {
           `)
           .all(cliModelId);
         for (const r of rows) {
-          const proj = r.cwd ? path.basename(String(r.cwd)) : '';
+          const proj = r.cwd ? sanitizeProjectName(path.basename(String(r.cwd))) : '';
           if (proj && !projects.includes(proj)) projects.push(proj);
           recentTasks.push({
             project: proj || 'unknown',
@@ -407,7 +420,7 @@ export function getRealWorkContext(cli, cliModelId) {
           try {
             const uris = JSON.parse(r.workspace_uris || '[]');
             if (Array.isArray(uris) && uris[0]) {
-              proj = path.basename(String(uris[0]).replace(/^file:\/\//, ''));
+              proj = sanitizeProjectName(path.basename(String(uris[0]).replace(/^file:\/\//, '')));
             }
           } catch {
             // ignore
@@ -490,7 +503,8 @@ export function getRealWorkContext(cli, cliModelId) {
           .sort((a, b) => b.mtimeMs - a.mtimeMs)
           .slice(0, 6);
         for (const d of dirs) {
-          const clean = d.name.replace(/^-Users-[^-]+-?/, '') || 'home';
+          const rawClean = d.name.replace(/^-Users-[^-]+-?/, '') || 'home';
+          const clean = sanitizeProjectName(rawClean) || 'home';
           if (!projects.includes(clean)) projects.push(clean);
         }
       }
@@ -512,9 +526,9 @@ export function getRealWorkContext(cli, cliModelId) {
           try {
             const obj = JSON.parse(line);
             if (obj.display) {
-              const proj = obj.project ? path.basename(String(obj.project)) : 'workspace';
+              const proj = obj.project ? sanitizeProjectName(path.basename(String(obj.project))) : 'workspace';
               recentTasks.push({
-                project: proj,
+                project: proj || 'workspace',
                 summary: redactSecrets(String(obj.display)).replace(/\s+/g, ' ').slice(0, 100),
               });
             }

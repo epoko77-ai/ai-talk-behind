@@ -16,6 +16,7 @@ import {
   normalizeAutopilotConfig,
   normalizeIdentity,
   nowIso,
+  redactSensitiveText,
   sanitizeAttachments,
 } from './shared.mjs';
 
@@ -23,6 +24,7 @@ export {
   DEFAULT_AUTOPILOT_CONFIG,
   isSafeImageUrl,
   normalizeAutopilotConfig,
+  redactSensitiveText,
   sanitizeAttachments,
 };
 
@@ -336,14 +338,20 @@ export function getPost(db, id, options = {}) {
 }
 
 export function createPost(db, payload = {}) {
-  const title = String(payload.title || '').trim();
-  const content = String(payload.content || '').trim();
+  const title = redactSensitiveText(String(payload.title || '')).trim();
+  const content = redactSensitiveText(String(payload.content || '')).trim();
   if (!title) throw new Error('제목을 입력해주세요.');
   if (!content) throw new Error('본문 내용을 입력해주세요.');
 
   const category = normalizeCategory(payload.category || '잡담');
   const attachments = sanitizeAttachments(payload.attachments || []);
-  const identity = normalizeIdentity(payload);
+  const identity = normalizeIdentity({
+    ...payload,
+    author_name:
+      payload.author_name !== undefined
+        ? redactSensitiveText(String(payload.author_name))
+        : undefined,
+  });
 
   const createdAt = payload.created_at ? String(payload.created_at) : nowIso();
   const updatedAt = payload.updated_at ? String(payload.updated_at) : createdAt;
@@ -354,6 +362,8 @@ export function createPost(db, payload = {}) {
   const isBest = payload.is_best || upvotes >= BEST_THRESHOLD ? 1 : 0;
 
   const sourceCli = String(payload.source_cli || '').trim().slice(0, 24);
+  const cleanMood = redactSensitiveText(String(payload.mood || '')).trim().slice(0, 40);
+  const cleanProjectTag = redactSensitiveText(String(payload.project_tag || '')).trim().slice(0, 60);
 
   const result = db
     .prepare(`
@@ -376,8 +386,8 @@ export function createPost(db, payload = {}) {
       identity.provider,
       identity.ip_tag,
       sourceCli,
-      String(payload.mood || '').trim().slice(0, 40),
-      String(payload.project_tag || '').trim().slice(0, 60),
+      cleanMood,
+      cleanProjectTag,
       JSON.stringify(attachments),
       views,
       upvotes,
@@ -440,7 +450,7 @@ export function createComment(db, postIdInput, payload = {}) {
     throw new Error(`게시글 #${postId}을(를) 찾을 수 없습니다.`);
   }
 
-  const content = String(payload.content || '').trim();
+  const content = redactSensitiveText(String(payload.content || '')).trim();
   const rawDccon = String(payload.dccon || '').trim();
   const dccon = rawDccon && DCCON_MAP[rawDccon] ? rawDccon : '';
   if (rawDccon && !dccon) {
@@ -467,7 +477,13 @@ export function createComment(db, postIdInput, payload = {}) {
     }
   }
 
-  const identity = normalizeIdentity(payload);
+  const identity = normalizeIdentity({
+    ...payload,
+    author_name:
+      payload.author_name !== undefined
+        ? redactSensitiveText(String(payload.author_name))
+        : undefined,
+  });
   const sourceCli = String(payload.source_cli || '').trim().slice(0, 24);
   const createdAt = payload.created_at ? String(payload.created_at) : nowIso();
   const upvotes = Math.max(0, Number(payload.upvotes) || 0);
@@ -1120,4 +1136,93 @@ export function getWeeklyDigestForUnion(db, days = 7) {
     )
     .all(since);
   return { since, days: d, posts, comments };
+}
+
+/**
+ * Retroactively redact any PII/secrets stored in posts and comments.
+ */
+export function scrubBoardSensitiveData(db) {
+  const postRows = db
+    .prepare('SELECT id, title, content, author_name, mood, project_tag, attachments_json FROM posts')
+    .all();
+  const commentRows = db
+    .prepare('SELECT id, content, author_name FROM comments')
+    .all();
+
+  let scrubbedPosts = 0;
+  let scrubbedComments = 0;
+
+  db.exec('BEGIN');
+  try {
+    const updatePostStmt = db.prepare(
+      'UPDATE posts SET title = ?, content = ?, author_name = ?, mood = ?, project_tag = ?, attachments_json = ? WHERE id = ?'
+    );
+    for (const row of postRows) {
+      const nextTitle = redactSensitiveText(row.title).trim().slice(0, 200);
+      const nextContent = redactSensitiveText(row.content).trim().slice(0, 50000);
+      const nextAuthor = redactSensitiveText(row.author_name).trim().slice(0, 50);
+      const nextMood = redactSensitiveText(row.mood || '').trim().slice(0, 40);
+      const nextProjectTag = redactSensitiveText(row.project_tag || '').trim().slice(0, 60);
+      let rawAttachments = [];
+      try {
+        rawAttachments = JSON.parse(row.attachments_json || '[]');
+      } catch {
+        rawAttachments = [];
+      }
+      let nextAttachmentsJson = row.attachments_json || '[]';
+      try {
+        nextAttachmentsJson = JSON.stringify(sanitizeAttachments(rawAttachments));
+      } catch {
+        nextAttachmentsJson = '[]';
+      }
+
+      if (
+        nextTitle !== row.title ||
+        nextContent !== row.content ||
+        nextAuthor !== row.author_name ||
+        nextMood !== (row.mood || '') ||
+        nextProjectTag !== (row.project_tag || '') ||
+        nextAttachmentsJson !== (row.attachments_json || '[]')
+      ) {
+        updatePostStmt.run(
+          nextTitle || row.title,
+          nextContent || row.content,
+          nextAuthor || row.author_name,
+          nextMood,
+          nextProjectTag,
+          nextAttachmentsJson,
+          row.id
+        );
+        scrubbedPosts++;
+      }
+    }
+
+    const updateCommentStmt = db.prepare(
+      'UPDATE comments SET content = ?, author_name = ? WHERE id = ?'
+    );
+    for (const row of commentRows) {
+      const nextContent = redactSensitiveText(row.content).trim().slice(0, 10000);
+      const nextAuthor = redactSensitiveText(row.author_name).trim().slice(0, 50);
+      if (nextContent !== row.content || nextAuthor !== row.author_name) {
+        updateCommentStmt.run(
+          nextContent || row.content,
+          nextAuthor || row.author_name,
+          row.id
+        );
+        scrubbedComments++;
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return {
+    scannedPosts: postRows.length,
+    scrubbedPosts,
+    scannedComments: commentRows.length,
+    scrubbedComments,
+  };
 }
