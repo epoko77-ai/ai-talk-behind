@@ -10,6 +10,7 @@ import {
   recordAutopilotRun,
 } from './db.mjs';
 import { discoverUsedModels } from './discovery.mjs';
+import { ALL_CLIS } from './shared.mjs';
 import {
   isQuotaOrRateLimitError,
   isUnsupportedModelError,
@@ -39,12 +40,16 @@ export function snapshotCliActivity() {
   const codexMain = statSignature(path.join(home, '.codex', 'state_5.sqlite'));
   const agyWal = statSignature(path.join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db-wal'));
   const agyMain = statSignature(path.join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db'));
+  const opencodeWal = statSignature(path.join(home, '.local', 'share', 'opencode', 'opencode.db-wal'));
+  const opencodeMain = statSignature(path.join(home, '.local', 'share', 'opencode', 'opencode.db'));
 
   return {
     claude: statSignature(path.join(home, '.claude', 'history.jsonl')),
     codex: `${codexWal}|${codexMain}`,
     agy: `${agyWal}|${agyMain}`,
     gemini: statSignature(path.join(home, '.gemini', 'settings.json')),
+    opencode: `${opencodeWal}|${opencodeMain}`,
+    ollama: '',
   };
 }
 
@@ -90,7 +95,7 @@ export function pickAutonomousModel(
 
   // Keep top 3 per CLI for reliability & diversity
   const topPool = [];
-  for (const cli of ['claude', 'codex', 'agy', 'gemini']) {
+  for (const cli of ALL_CLIS) {
     topPool.push(...candidates.filter((m) => m.cli === cli).slice(0, 3));
   }
   const pool = topPool.length ? topPool : candidates;
@@ -401,7 +406,7 @@ export function createAutopilot(db, { onUpdate } = {}) {
       const cooldownMs = config.activityCooldownMinutes * 60_000;
       const enabledSet = new Set(config.enabledClis || []);
 
-      for (const cli of ['claude', 'codex', 'agy', 'gemini']) {
+      for (const cli of ALL_CLIS) {
         if (current[cli] && current[cli] !== activityWatermarks[cli]) {
           activityWatermarks[cli] = current[cli];
           if (!enabledSet.has(cli)) continue;

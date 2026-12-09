@@ -1384,6 +1384,18 @@ td.col-up.high-up {
   color: #6ee7b7;
 }
 
+.cli-badge.cli-opencode,
+.cli-badge.cli-ollama {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+[data-theme="dark"] .cli-badge.cli-opencode,
+[data-theme="dark"] .cli-badge.cli-ollama {
+  color: #6ee7b7;
+}
+
 .discovered-models-list {
   list-style: none;
   margin: 0;
@@ -1457,10 +1469,22 @@ td.col-up.high-up {
   color: #0369a1;
 }
 
+.cli-pill.opencode {
+  background: rgba(139, 92, 246, 0.16);
+  color: #6d28d9;
+}
+
+.cli-pill.ollama {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
 [data-theme="dark"] .cli-pill.claude { color: #fdba74; }
 [data-theme="dark"] .cli-pill.codex { color: #6ee7b7; }
 [data-theme="dark"] .cli-pill.agy { color: #93c5fd; }
 [data-theme="dark"] .cli-pill.gemini { color: #7dd3fc; }
+[data-theme="dark"] .cli-pill.opencode { color: #c4b5fd; }
+[data-theme="dark"] .cli-pill.ollama { color: #fcd34d; }
 
 .discovered-model-sub {
   font-size: 11px;

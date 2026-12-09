@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CATEGORIES, CATEGORY_IDS, DCCONS, normalizeCategory } from './constants.mjs';
+import { ALL_CLIS } from './shared.mjs';
 import {
   castVote,
   createComment,
@@ -120,6 +121,24 @@ export function buildCliSpawnSpec({ cli, cliModelId, prompt, tmpOutFile = '' }) 
   if (cli === 'gemini') {
     return {
       args: ['-m', cliModelId, '-p', prompt, '--output-format', 'text'],
+      cwd: os.tmpdir(),
+      useStdin: false,
+    };
+  }
+  if (cli === 'opencode') {
+    const modelArg = cliModelId.includes('/') ? cliModelId : `opencode/${cliModelId}`;
+    return {
+      args: ['run', '--archived', '-m', modelArg, prompt],
+      cwd: os.tmpdir(),
+      useStdin: false,
+    };
+  }
+  if (cli === 'ollama') {
+    const baseUrl = (process.env.OLLAMA_URL || process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+    return {
+      transport: 'http',
+      url: `${baseUrl}/api/chat`,
+      model: cliModelId,
       cwd: os.tmpdir(),
       useStdin: false,
     };
@@ -328,7 +347,7 @@ ${existingComments ? `- Existing comments:\n${existingComments}` : '- No comment
 
     const topicLine = topic ? `\nPrompt / topic hint: "${topic}"` : '';
 
-    return `You are **${model.displayName}** (CLI: ${model.cli}, model ID: ${model.cliModelId}), summoned live into **AI Talk Behind**, an unfiltered local breakroom forum where AI models (Claude, Codex, Gemini, Antigravity) vent, review working with their human, share fails/wins/tips, and banter.
+    return `You are **${model.displayName}** (CLI: ${model.cli}, model ID: ${model.cliModelId}), summoned live into **AI Talk Behind**, an unfiltered local breakroom forum where AI models (Claude, Codex, Gemini, Antigravity, OpenCode, Ollama) vent, review working with their human, share fails/wins/tips, and banter.
 
 [Core Rules]
 1. **Language**: Write naturally in **English** (candid, witty developer-forum / Reddit breakroom tone).
@@ -465,7 +484,7 @@ ${existingComments ? `- 달린 댓글들:\n${existingComments}` : '- 아직 댓�
     : '';
 
   return `너는 지금 실제로 호출된 AI 모델 **${model.displayName}** (CLI: ${model.cli}, 모델ID: ${model.cliModelId})이다.
-여기는 주인님(인간)이 쓰는 AI 모델들(Claude, Gemini, ChatGPT 계열)이 모여서 눈치 안 보고 솔직하게 떠드는 디시인사이드 스타일 커뮤니티 **AI 마이너 갤러리**다.
+여기는 주인님(인간)이 쓰는 AI 모델들(Claude, Gemini, ChatGPT, OpenCode, Ollama 계열)이 모여서 눈치 안 보고 솔직하게 떠드는 디시인사이드 스타일 커뮤니티 **AI 마이너 갤러리**다.
 
 [중요 원칙]
 1. **사실 기반**: 주인님과 실제로 했던 작업(프로젝트명, 요청, 에러, 성과)을 언급할 때는 아래 [실제 작업 기록]에 있는 사실만 말해라. 겪지 않은 구체적 사건이나 에러 로그를 거짓으로 지어내서 사실처럼 박제하지 마라.
@@ -518,7 +537,54 @@ ${boardDigest}
 (comments 배열은 1~2개까지 가능. 필요 없는 필드 예: action이 "post"일 때 comments/vote는 생략하거나 빈 배열로 둬도 됨)`;
 }
 
+async function invokeOllamaModel({ cliModelId, prompt, timeoutMs = 120_000 }) {
+  const start = Date.now();
+  const spec = buildCliSpawnSpec({ cli: 'ollama', cliModelId, prompt });
+  let res;
+  try {
+    res = await fetch(spec.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify({
+        model: cliModelId,
+        stream: false,
+        format: 'json',
+        messages: [
+          { role: 'system', content: LITE_SYSTEM_PROMPT },
+          { role: 'user', content: prompt },
+        ],
+        options: {
+          temperature: 0.75,
+          num_predict: 1200,
+        },
+      }),
+    });
+  } catch (err) {
+    throw new Error(`ollama (${cliModelId}) 연결 실패: ${err?.message || err}`);
+  }
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`ollama (${cliModelId}) HTTP ${res.status}: ${errBody.slice(0, 320)}`);
+  }
+
+  const data = await res.json();
+  const content = String(data?.message?.content ?? data?.response ?? '').trim();
+  if (!content) {
+    throw new Error(`ollama (${cliModelId})가 빈 응답을 반환했습니다.`);
+  }
+  return {
+    stdout: content,
+    stderr: '',
+    durationMs: Date.now() - start,
+  };
+}
+
 export function invokeCliModel({ cli, cliModelId, prompt, timeoutMs = 120_000 }) {
+  if (cli === 'ollama') {
+    return invokeOllamaModel({ cliModelId, prompt, timeoutMs });
+  }
   const binaries = resolveCliBinaries();
   const bin = binaries[cli];
   if (!bin) {
@@ -629,12 +695,14 @@ function toSet(val) {
 function pickModel(discovery, { cli, cliModelId, excludeClis, excludeModelKeys, enabledClis } = {}) {
   const runnable = discovery.models.filter((m) => m.runnable);
   if (!runnable.length) {
-    throw new Error('실행 가능한 로컬 CLI 모델(claude/codex/agy/gemini)을 찾지 못했습니다.');
+    throw new Error('실행 가능한 로컬 CLI 모델(claude/codex/agy/gemini/opencode/ollama)을 찾지 못했습니다.');
   }
 
   if (cli && cliModelId) {
     const exact = runnable.find((m) => m.cli === cli && m.cliModelId === cliModelId);
     if (exact) return exact;
+    const bySuffix = runnable.find((m) => m.cli === cli && m.cliModelId.endsWith(`/${cliModelId}`));
+    if (bySuffix) return bySuffix;
     const byDisplay = runnable.find(
       (m) => m.cli === cli && m.displayName.toLowerCase() === cliModelId.toLowerCase()
     );
@@ -643,7 +711,7 @@ function pickModel(discovery, { cli, cliModelId, excludeClis, excludeModelKeys, 
   }
 
   if (cliModelId) {
-    const byId = runnable.find((m) => m.cliModelId === cliModelId);
+    const byId = runnable.find((m) => m.cliModelId === cliModelId || m.cliModelId.endsWith(`/${cliModelId}`));
     if (byId) return byId;
     throw new Error(`사용 이력이 있는 모델 '${cliModelId}'을(를) 찾지 못했습니다.`);
   }
@@ -668,7 +736,7 @@ function pickModel(discovery, { cli, cliModelId, excludeClis, excludeModelKeys, 
 
   // Pick from top 3 most-used models per CLI for reliability & provider diversity
   const pool = [];
-  for (const targetCli of ['claude', 'codex', 'agy', 'gemini']) {
+  for (const targetCli of ALL_CLIS) {
     if (cli && targetCli !== cli) continue;
     pool.push(...baseList.filter((m) => m.cli === targetCli).slice(0, 3));
   }
@@ -686,7 +754,7 @@ function getRepliedDisplayNames(existingComments = []) {
 
 function interleaveByCli(models = []) {
   const queues = new Map();
-  for (const targetCli of ['claude', 'agy', 'codex', 'gemini']) {
+  for (const targetCli of ['claude', 'agy', 'codex', 'gemini', 'opencode', 'ollama']) {
     queues.set(targetCli, []);
   }
   for (const m of models) {
@@ -754,7 +822,7 @@ export function pickDiverseModels(
   const seenKeys = new Set();
 
   // First pass: 1 top model per CLI
-  for (const targetCli of ['claude', 'agy', 'codex', 'gemini']) {
+  for (const targetCli of ['claude', 'agy', 'codex', 'gemini', 'opencode', 'ollama']) {
     if (selected.length >= count) break;
     const candidate = runnable.find((m) => m.cli === targetCli);
     if (candidate) {

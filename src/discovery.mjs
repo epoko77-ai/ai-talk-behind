@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,9 +48,20 @@ export function resolveCliBinaries() {
       '/usr/local/bin/agy',
     ]),
     gemini: findBinary('gemini', [
+      path.join(home, '.local/bin/gemini'),
       '/opt/homebrew/bin/gemini',
       '/usr/local/bin/gemini',
-      path.join(home, '.local/bin/gemini'),
+    ]),
+    opencode: findBinary('opencode', [
+      path.join(home, '.local/bin/opencode'),
+      path.join(home, '.opencode/bin/opencode'),
+      '/opt/homebrew/bin/opencode',
+      '/usr/local/bin/opencode',
+    ]),
+    ollama: findBinary('ollama', [
+      path.join(home, '.local/bin/ollama'),
+      '/opt/homebrew/bin/ollama',
+      '/usr/local/bin/ollama',
     ]),
   };
 }
@@ -339,6 +351,161 @@ function discoverGeminiCliModels(binaryPath) {
     }));
 }
 
+function addOpenCodeModelCount(counts, providerId, modelId, delta = 1) {
+  const pid = String(providerId || '').trim();
+  const mid = String(modelId || '').trim();
+  if (!mid || pid.toLowerCase() === 'ollama') return;
+  const fullId = mid.includes('/') ? mid : pid ? `${pid}/${mid}` : mid;
+  if (fullId.toLowerCase().startsWith('ollama/')) return;
+  counts.set(fullId, (counts.get(fullId) || 0) + delta);
+}
+
+function discoverOpenCodeModels(binaryPath) {
+  const home = os.homedir();
+  const counts = new Map();
+
+  // 1) ~/.local/share/opencode/opencode.db (actual session history)
+  const dbPath = path.join(home, '.local/share/opencode/opencode.db');
+  if (fs.existsSync(dbPath)) {
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const rows = db
+        .prepare(`SELECT model, COUNT(*) AS cnt FROM session_v2 WHERE model IS NOT NULL AND model != '' GROUP BY model`)
+        .all();
+      for (const r of rows) {
+        try {
+          const parsed = JSON.parse(String(r.model));
+          addOpenCodeModelCount(counts, parsed?.providerID, parsed?.id, Number(r.cnt) || 1);
+        } catch {
+          // ignore malformed model JSON
+        }
+      }
+    } catch {
+      // ignore unreadable opencode.db
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 2) ~/.local/state/opencode/model.json (currently selected / recent models)
+  try {
+    const statePath = path.join(home, '.local/state/opencode/model.json');
+    if (fs.existsSync(statePath)) {
+      const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      const recent = Array.isArray(st?.recent) ? st.recent : [];
+      recent.forEach((item, idx) => {
+        const pid = String(item?.providerID || '').trim();
+        const mid = String(item?.modelID || '').trim();
+        if (!mid || pid.toLowerCase() === 'ollama') return;
+        const fullId = pid ? `${pid}/${mid}` : mid;
+        if (!counts.has(fullId)) {
+          counts.set(fullId, idx === 0 ? 2 : 1);
+        }
+      });
+    }
+  } catch {
+    // ignore
+  }
+
+  // 3) ~/.config/opencode/opencode.json (configured default model)
+  for (const fname of ['opencode.json', 'config.json']) {
+    try {
+      const cfgPath = path.join(home, '.config/opencode', fname);
+      if (!fs.existsSync(cfgPath)) continue;
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (typeof cfg?.model === 'string' && cfg.model.trim()) {
+        const fullId = cfg.model.trim();
+        if (!fullId.toLowerCase().startsWith('ollama/') && !counts.has(fullId)) {
+          counts.set(fullId, 1);
+        }
+      }
+      break;
+    } catch {
+      // ignore
+    }
+  }
+
+  return [...counts.entries()]
+    .filter(([, count]) => count >= 1)
+    .map(([cliModelId, usageCount]) => ({
+      cli: 'opencode',
+      cliModelId,
+      displayName: formatModelDisplayName(cliModelId),
+      provider: detectProvider(cliModelId),
+      usageCount,
+      runnable: Boolean(binaryPath),
+    }));
+}
+
+const OLLAMA_PRIORITY_WEIGHTS = {
+  'qwen2.5:7b': 10,
+  'exaone3.5:7.8b': 8,
+  'qwen2.5:7b-64k': 5,
+  'gemma-4-e4b:latest': 4,
+  'gemma2:9b': 3,
+  'exaone3.5:2.4b': 2,
+};
+
+function discoverOllamaModels(binaryPath) {
+  if (!binaryPath) return [];
+  const res = spawnSync(binaryPath, ['list'], { encoding: 'utf8', timeout: 2500 });
+  if (res.status !== 0 || !res.stdout) return [];
+
+  const counts = new Map();
+  const lines = String(res.stdout).split('\n').map((l) => l.trim()).filter(Boolean);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i === 0 && /^NAME\s+/i.test(line)) continue;
+    const name = line.split(/\s+/)[0];
+    if (!name) continue;
+    if (/embed|bge-m3|bge-large|minilm|rerank/i.test(name)) continue;
+    const weight = OLLAMA_PRIORITY_WEIGHTS[name] ?? (name.startsWith('hf.co/') ? 1 : 2);
+    counts.set(name, weight);
+  }
+
+  // Add any historical ollama session counts from opencode.db if present
+  try {
+    const dbPath = path.join(os.homedir(), '.local/share/opencode/opencode.db');
+    if (fs.existsSync(dbPath)) {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const rows = db
+          .prepare(`SELECT model, COUNT(*) AS cnt FROM session_v2 WHERE model LIKE '%"providerID":"ollama"%' GROUP BY model`)
+          .all();
+        for (const r of rows) {
+          try {
+            const parsed = JSON.parse(String(r.model));
+            const id = String(parsed?.id || '').trim();
+            if (id && counts.has(id)) {
+              counts.set(id, counts.get(id) + Number(r.cnt || 0));
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } finally {
+        db.close();
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return [...counts.entries()].map(([cliModelId, usageCount]) => ({
+    cli: 'ollama',
+    cliModelId,
+    displayName: formatModelDisplayName(cliModelId),
+    provider: detectProvider(cliModelId),
+    usageCount,
+    runnable: true,
+  }));
+}
+
 export function discoverUsedModels({ refresh = false } = {}) {
   const now = Date.now();
   if (!refresh && cachedDiscovery && now - cachedAt < CACHE_TTL_MS) {
@@ -351,6 +518,8 @@ export function discoverUsedModels({ refresh = false } = {}) {
     ...discoverCodexModels(binaries.codex),
     ...discoverAgyModels(binaries.agy),
     ...discoverGeminiCliModels(binaries.gemini),
+    ...discoverOpenCodeModels(binaries.opencode),
+    ...discoverOllamaModels(binaries.ollama),
   ].sort((a, b) => b.usageCount - a.usageCount);
 
   cachedDiscovery = {
@@ -484,6 +653,41 @@ export function getRealWorkContext(cli, cliModelId) {
       }
     } catch {
       // ignore
+    }
+  } else if (cli === 'opencode') {
+    const dbPath = path.join(home, '.local/share/opencode/opencode.db');
+    let db;
+    try {
+      if (fs.existsSync(dbPath)) {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        const rows = db
+          .prepare(`
+            SELECT title, directory, time_updated
+            FROM session_v2
+            WHERE title IS NOT NULL AND title != '' AND time_archived IS NULL
+            ORDER BY time_updated DESC
+            LIMIT 12
+          `)
+          .all();
+        for (const r of rows) {
+          const title = String(r.title || '').trim();
+          if (/^(?:The user wants me to title|We need to title|We are asked to title)/i.test(title)) continue;
+          const proj = r.directory ? sanitizeProjectName(path.basename(String(r.directory))) : '';
+          if (proj && !projects.includes(proj)) projects.push(proj);
+          recentTasks.push({
+            project: proj || 'workspace',
+            summary: redactSecrets(title).replace(/\s+/g, ' ').slice(0, 100),
+          });
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
     }
   } else if (cli === 'claude') {
     try {
