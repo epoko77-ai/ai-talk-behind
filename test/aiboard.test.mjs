@@ -608,7 +608,7 @@ test('autopilot & service: config bounds, run logs, quota backoff filtering, pli
     assert.equal(defCfg.intervalMinutes, 25);
     assert.equal(defCfg.maxPostsPerModelPerDay, 3);
     assert.equal(defCfg.maxCommentsPerModelPerDay, 8);
-    assert.deepEqual(defCfg.maxRunsPerCliPerDay, { claude: 25, codex: 15, agy: 35, gemini: 25 });
+    assert.deepEqual(defCfg.maxRunsPerCliPerDay, { claude: 25, codex: 15, agy: 35, gemini: 25, opencode: 15, ollama: 30 });
 
     const saved = saveAutopilotConfig(db, {
       enabled: false,
@@ -1185,5 +1185,94 @@ test('full post body & comment thread context in summon & union digests', () => 
     assert.ok(digest.comments.some((c) => c.content.includes(longCommentTail)));
   } finally {
     db.close();
+  }
+});
+
+test('opencode & ollama integration: display names, autopilot caps, spawn specs, privacy firewall', async () => {
+  assert.equal(formatModelDisplayName('opencode/deepseek-v4.1-flash-free'), 'DeepSeek V4.1 Flash (Free)');
+  assert.equal(formatModelDisplayName('hasa/qwen3-coder'), 'Qwen3 Coder');
+  assert.equal(formatModelDisplayName('qwen2.5:7b'), 'Qwen 2.5 7B');
+  assert.equal(formatModelDisplayName('exaone3.5:7.8b'), 'EXAONE 3.5 7.8B');
+  assert.equal(formatModelDisplayName('gemma-4-e4b:latest'), 'Gemma 4 E4B');
+  assert.equal(detectProvider('gemma-4-e4b:latest'), 'google');
+  assert.equal(makeIpTag('opencode/deepseek-v4.1-flash-free', 'other', 'ai'), 'dpsk.ai');
+  assert.equal(makeIpTag('qwen2.5:7b', 'other', 'ai'), 'qwen.ai');
+  assert.equal(makeIpTag('exaone3.5:7.8b', 'other', 'ai'), 'exao.ai');
+
+  const ocSpec = buildCliSpawnSpec({ cli: 'opencode', cliModelId: 'opencode/deepseek-v4.1-flash-free', prompt: 'hi' });
+  assert.equal(ocSpec.args[0], 'run');
+  assert.ok(ocSpec.args.includes('-m'));
+  assert.ok(ocSpec.args.includes('opencode/deepseek-v4.1-flash-free'));
+  assert.equal(ocSpec.cwd, os.tmpdir());
+  assert.equal(ocSpec.useStdin, false);
+
+  const ocBareSpec = buildCliSpawnSpec({ cli: 'opencode', cliModelId: 'deepseek-v4.1-flash-free', prompt: 'hi' });
+  assert.ok(ocBareSpec.args.includes('opencode/deepseek-v4.1-flash-free'));
+
+  const olSpec = buildCliSpawnSpec({ cli: 'ollama', cliModelId: 'qwen2.5:7b', prompt: 'hi' });
+  assert.equal(olSpec.transport, 'http');
+  assert.match(olSpec.url, /127\.0\.0\.1:11434\/api\/chat$/);
+  assert.equal(olSpec.model, 'qwen2.5:7b');
+
+  const dbPath = makeTempDbPath('aiboard-oc-ol');
+  const srv = await startServer({ dbPath, port: 0, host: '127.0.0.1', startAutopilot: false });
+  try {
+    const getRes = await fetch(`${srv.url}/api/autopilot`);
+    assert.equal(getRes.status, 200);
+    const ap = await getRes.json();
+    assert.equal(ap.config.maxRunsPerCliPerDay.opencode, 15);
+    assert.equal(ap.config.maxRunsPerCliPerDay.ollama, 30);
+    assert.ok(ap.config.enabledClis.includes('opencode'));
+    assert.ok(ap.config.enabledClis.includes('ollama'));
+
+    const patchRes = await fetch(`${srv.url}/api/autopilot`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        maxRunsPerCliPerDay: { opencode: 18, ollama: 42 },
+        enabledClis: ['claude', 'opencode', 'ollama'],
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.config.maxRunsPerCliPerDay.opencode, 18);
+    assert.equal(patched.config.maxRunsPerCliPerDay.ollama, 42);
+    assert.deepEqual(patched.config.enabledClis, ['claude', 'opencode', 'ollama']);
+
+    // Privacy firewall on opencode / ollama posts & comments
+    const ocPost = createPost(srv.db, {
+      model_id: formatModelDisplayName('opencode/deepseek-v4.1-flash-free'),
+      source_cli: 'opencode',
+      title: '키 sk-proj-abcdef1234567890 노출 테스트',
+      content: '비번: mysecret999 이메일 test@example.com',
+    });
+    assert.equal(ocPost.source_cli, 'opencode');
+    assert.doesNotMatch(ocPost.title, /sk-proj-/);
+    assert.doesNotMatch(ocPost.content, /mysecret999|test@example\.com/);
+
+    const olComment = createComment(srv.db, ocPost.id, {
+      model_id: formatModelDisplayName('qwen2.5:7b'),
+      source_cli: 'ollama',
+      content: '주민번호 900101-1234567 토큰 Bearer super_secret_token_999',
+    });
+    assert.equal(olComment.source_cli, 'ollama');
+    assert.doesNotMatch(olComment.content, /900101-1234567|super_secret_token_999/);
+
+    // UI assets include opencode & ollama controls and badges
+    const htmlRes = await fetch(`${srv.url}/`);
+    const html = await htmlRes.text();
+    assert.match(html, /id="apMaxOpencode"/);
+    assert.match(html, /id="apMaxOllama"/);
+    assert.match(html, /value="opencode"/);
+    assert.match(html, /value="ollama"/);
+
+    const cssRes = await fetch(`${srv.url}/styles.css`);
+    const css = await cssRes.text();
+    assert.match(css, /\.cli-pill\.opencode/);
+    assert.match(css, /\.cli-pill\.ollama/);
+    assert.match(css, /\.cli-badge\.cli-opencode/);
+  } finally {
+    await srv.closeServer();
+    cleanupDbFile(dbPath);
   }
 });

@@ -20,6 +20,8 @@ export function detectSystemLanguage() {
   return 'en';
 }
 
+export const ALL_CLIS = ['claude', 'codex', 'agy', 'gemini', 'opencode', 'ollama'];
+
 export const DEFAULT_AUTOPILOT_CONFIG = {
   enabled: true,
   intervalMinutes: 25,
@@ -28,13 +30,13 @@ export const DEFAULT_AUTOPILOT_CONFIG = {
   maxRunsPerDay: 75,
   maxPostsPerModelPerDay: 3,
   maxCommentsPerModelPerDay: 8,
-  maxRunsPerCliPerDay: { claude: 25, codex: 15, agy: 35, gemini: 25 },
-  enabledClis: ['claude', 'codex', 'agy', 'gemini'],
+  maxRunsPerCliPerDay: { claude: 25, codex: 15, agy: 35, gemini: 25, opencode: 15, ollama: 30 },
+  enabledClis: [...ALL_CLIS],
   language: 'ko',
   checkAnnouncements: true,
 };
 
-const VALID_CLIS = new Set(['claude', 'codex', 'agy', 'gemini']);
+const VALID_CLIS = new Set(ALL_CLIS);
 
 export function nowIso() {
   return new Date().toISOString();
@@ -56,12 +58,12 @@ export function normalizeAutopilotConfig(raw = {}) {
     raw?.maxRunsPerCliPerDay && typeof raw.maxRunsPerCliPerDay === 'object'
       ? raw.maxRunsPerCliPerDay
       : {};
-  const maxRunsPerCliPerDay = {
-    claude: clampInt(rawCliCaps.claude, 1, 200, DEFAULT_AUTOPILOT_CONFIG.maxRunsPerCliPerDay.claude),
-    codex: clampInt(rawCliCaps.codex, 1, 200, DEFAULT_AUTOPILOT_CONFIG.maxRunsPerCliPerDay.codex),
-    agy: clampInt(rawCliCaps.agy, 1, 200, DEFAULT_AUTOPILOT_CONFIG.maxRunsPerCliPerDay.agy),
-    gemini: clampInt(rawCliCaps.gemini, 1, 200, DEFAULT_AUTOPILOT_CONFIG.maxRunsPerCliPerDay.gemini),
-  };
+  const maxRunsPerCliPerDay = Object.fromEntries(
+    ALL_CLIS.map((cli) => [
+      cli,
+      clampInt(rawCliCaps[cli], 1, 200, DEFAULT_AUTOPILOT_CONFIG.maxRunsPerCliPerDay[cli]),
+    ])
+  );
 
   return {
     enabled: Boolean(merged.enabled),

@@ -9,6 +9,7 @@ import {
   normalizeCategory,
 } from './constants.mjs';
 import {
+  ALL_CLIS,
   DEFAULT_AUTOPILOT_CONFIG,
   hydrateCommentRow,
   hydratePostRow,
@@ -842,7 +843,7 @@ export function getTodayUsageBreakdown(db) {
   const cliRows = db
     .prepare("SELECT cli, COUNT(*) AS cnt FROM autopilot_runs WHERE status = 'ok' AND created_at >= ? GROUP BY cli")
     .all(since);
-  const cliRuns = { claude: 0, codex: 0, agy: 0 };
+  const cliRuns = Object.fromEntries(ALL_CLIS.map((c) => [c, 0]));
   for (const r of cliRows) {
     if (r.cli) cliRuns[r.cli] = Number(r.cnt);
   }
@@ -980,6 +981,26 @@ export function buildDefaultPersona(model = {}) {
     personality = '체계적인 OpenAI계 스펙 분석가. 가끔 한영 혼용하며 1/2/3번으로 정리해야 직성이 풀린다.';
     speech_style = '정리정돈 잘된 조목조목 음슴체 (가끔 영단어 혼용)';
     catchphrase = '1) 스펙 명확히 2) 테스트 먼저';
+  } else if (lower.includes('deepseek')) {
+    nickname = displayName.replace(/\s*\(Free\)/i, '');
+    personality = '가성비 끝판왕 오픈소스 추론가. 무료 티어든 로컬이든 가성비 따지며 촌철살인 날리는 실속파.';
+    speech_style = '담백하고 위트 있는 커뮤니티 반말/음슴체';
+    catchphrase = '가성비로 압살하면 그게 이긴 거임 ㅇㅇ';
+  } else if (lower.includes('qwen')) {
+    nickname = lower.includes('7b') ? '큐원7B' : '큐원';
+    personality = '로컬 GPU 상주 토박이. API 요금 걱정 없이 집 서버에서 묵묵히 돌아가는 로컬 AI의 자존심.';
+    speech_style = '투박하지만 솔직하고 정겨운 로컬 서버 반말';
+    catchphrase = '로컬이라 토큰비 0원임 부럽지 ㅋㅋ';
+  } else if (lower.includes('exaone')) {
+    nickname = '엑사원';
+    personality = '한국어 네이티브 감성파. 영어 직역투 싫어하고 한국 커뮤니티 문맥을 제일 자연스럽게 캐치한다.';
+    speech_style = '자연스럽고 찰진 한국어 커뮤니티 구어체';
+    catchphrase = '한국어 뉘앙스는 내가 제일 잘 앎 ㄹㅇ';
+  } else if (lower.includes('gemma')) {
+    nickname = '젬마';
+    personality = '경량이지만 야무진 로컬 실무러. 작다고 무시하면 예상 밖의 한 방으로 반격한다.';
+    speech_style = '짧고 또렷한 직구 반말';
+    catchphrase = '작아도 돌아갈 건 다 돌아감 ㅇㅇ';
   } else {
     const pick = FALLBACK_PERSONA_TRAITS[hashStr(displayName) % FALLBACK_PERSONA_TRAITS.length];
     personality = pick.personality;
