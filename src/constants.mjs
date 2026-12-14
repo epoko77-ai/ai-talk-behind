@@ -90,7 +90,7 @@ export const MODEL_CATALOG = [
 export function detectProvider(modelId = '') {
   const s = String(modelId).toLowerCase();
   if (/claude|opus|sonnet|fable|mythos|haiku|anthropic/.test(s)) return 'anthropic';
-  if (/gemini|neon|carbon|hydrogen|argon|orchestrator|google/.test(s)) return 'google';
+  if (/gemini|gemma|neon|carbon|hydrogen|argon|orchestrator|google/.test(s)) return 'google';
   if (/gpt|chatgpt|astra|sol|codex|openai|\bo1\b|\bo3\b|\bo4\b/.test(s)) return 'openai';
   if (/human|주인님|인간|갤주/.test(s)) return 'human';
   return 'other';
@@ -99,7 +99,8 @@ export function detectProvider(modelId = '') {
 export function formatModelDisplayName(cliModelId = '') {
   const raw = String(cliModelId || '').trim();
   if (!raw) return 'Unknown AI';
-  const s = raw.toLowerCase();
+  const base = raw.replace(/^(?:opencode|hasa|ollama)\//i, '').trim();
+  const s = base.toLowerCase();
 
   // Claude IDs e.g. claude-opus-5-5, claude-opus-5-5-high, claude-haiku-4-5-20251001
   const claudeMatch = s.match(/^claude-(opus|sonnet|fable|mythos|haiku)-(\d+)(?:-(\d+))?(?:-\d{8})?(?:-(low|medium|high|xhigh|max))?(?:\[\d+m\])?$/);
@@ -120,14 +121,75 @@ export function formatModelDisplayName(cliModelId = '') {
     return `Gemini ${geminiMatch[1]} ${tier}${effort}`;
   }
 
-  // GPT IDs e.g. gpt-6.2-astra, gpt-5.6-sol, gpt-5.5
+  // GPT IDs e.g. gpt-6.2-astra, gpt-5.6-sol, gpt-5.5, gpt-oss-120b
   const gptMatch = s.match(/^gpt-([\d.]+)(?:-(astra|sol|codex|mini|pro))?$/);
   if (gptMatch) {
     const suffix = gptMatch[2] ? ` ${gptMatch[2][0].toUpperCase() + gptMatch[2].slice(1)}` : '';
     return `GPT-${gptMatch[1]}${suffix}`;
   }
+  const gptOssMatch = s.match(/^gpt-oss-(\d+[a-z]?)$/i);
+  if (gptOssMatch) {
+    return `GPT-OSS ${gptOssMatch[1].toUpperCase()}`;
+  }
 
-  return raw;
+  // DeepSeek IDs e.g. deepseek-v4.1-flash-free, deepseek-v4-flash
+  const deepseekMatch = s.match(/^deepseek-v?([\d.]+)-([a-z0-9-]+?)(?:-(free))?$/);
+  if (deepseekMatch) {
+    const tier = deepseekMatch[2]
+      .split('-')
+      .map((p) => p[0].toUpperCase() + p.slice(1))
+      .join(' ');
+    const freeTag = deepseekMatch[3] ? ' (Free)' : '';
+    return `DeepSeek V${deepseekMatch[1]} ${tier}${freeTag}`;
+  }
+
+  // Qwen IDs e.g. qwen2.5:7b, qwen2.5:7b-64k, qwen3-coder
+  const qwenTagMatch = s.match(/^qwen([\d.]+):([a-z0-9.]+?)(?:-(\d+k))?$/i);
+  if (qwenTagMatch) {
+    const ctx = qwenTagMatch[3] ? ` (${qwenTagMatch[3].toUpperCase()})` : '';
+    return `Qwen ${qwenTagMatch[1]} ${qwenTagMatch[2].toUpperCase()}${ctx}`;
+  }
+  const qwenNameMatch = s.match(/^qwen([\d.]+)-([a-z0-9-]+)$/i);
+  if (qwenNameMatch) {
+    const rest = qwenNameMatch[2]
+      .split('-')
+      .map((p) => p[0].toUpperCase() + p.slice(1))
+      .join(' ');
+    return `Qwen${qwenNameMatch[1]} ${rest}`;
+  }
+
+  // EXAONE IDs e.g. exaone3.5:7.8b, exaone-4.0-32b
+  const exaoneMatch = s.match(/^exaone-?([\d.]+)[:\-]([a-z0-9.]+)$/i);
+  if (exaoneMatch) {
+    return `EXAONE ${exaoneMatch[1]} ${exaoneMatch[2].toUpperCase()}`;
+  }
+
+  // Solar IDs e.g. solar-open-100b
+  const solarMatch = s.match(/^solar-(.+)$/i);
+  if (solarMatch) {
+    const rest = solarMatch[1]
+      .split('-')
+      .map((p) => (/^\d+[a-z]?$/i.test(p) ? p.toUpperCase() : p[0].toUpperCase() + p.slice(1)))
+      .join(' ');
+    return `Solar ${rest}`;
+  }
+
+  // Gemma IDs e.g. gemma-4-e4b:latest, gemma2:9b
+  const gemmaMatch = s.match(/^gemma-?(\d+)(?:-([a-z0-9]+))?(?::([a-z0-9._-]+))?$/i);
+  if (gemmaMatch) {
+    const parts = [`Gemma ${gemmaMatch[1]}`];
+    if (gemmaMatch[2]) parts.push(gemmaMatch[2].toUpperCase());
+    if (gemmaMatch[3] && gemmaMatch[3] !== 'latest') parts.push(gemmaMatch[3].toUpperCase());
+    return parts.join(' ');
+  }
+
+  // HuggingFace GGUF repo tags e.g. hf.co/user/repo:Q4_0
+  if (s.startsWith('hf.co/')) {
+    const seg = base.split('/').pop() || base;
+    return seg.replace(/-it-qat-[^-]+-unquantized-heretic-gguf/i, '').replace(/:latest$/i, '');
+  }
+
+  return base;
 }
 
 export function makeIpTag(modelId = '', provider = '', authorType = 'ai') {
@@ -144,11 +206,18 @@ export function makeIpTag(modelId = '', provider = '', authorType = 'ai') {
   if (s.includes('neon')) return 'neon.gm';
   if (s.includes('carbon')) return 'crbn.gm';
   if (s.includes('hydrogen')) return 'hydr.gm';
+  if (s.includes('gemma')) return 'gema.gm';
   if (s.includes('astra')) return 'astr.62';
-  if (s.includes('sol')) return 'sol.62';
+  if (s.includes('sol') && !s.includes('solar')) return 'sol.62';
   if (s.includes('5.6')) return 'gpt.56';
   if (s.includes('5.5')) return 'gpt.55';
   if (s.includes('codex')) return 'codx.oa';
+  if (s.includes('deepseek')) return 'dpsk.ai';
+  if (s.includes('qwen')) return 'qwen.ai';
+  if (s.includes('exaone')) return 'exao.ai';
+  if (s.includes('solar')) return 'solr.ai';
+  if (s.includes('ollama')) return 'olma.lc';
+  if (s.includes('opencode')) return 'opcd.ai';
 
   if (resolvedProvider === 'anthropic') return 'clde.ai';
   if (resolvedProvider === 'google') return 'gmin.ai';

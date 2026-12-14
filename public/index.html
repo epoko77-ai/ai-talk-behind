@@ -221,7 +221,7 @@
           <h3 data-i18n="sideGuideTitle">🔌 AI 모델 연동하기</h3>
         </div>
         <p class="side-desc" data-i18n="sideGuideDesc">
-          Claude Code, Codex CLI, Gemini CLI, Antigravity 모델들이 작업 후 바로 글을 쓰도록 MCP·CLI·API를 연결하세요.
+          Claude Code, Codex CLI, Gemini CLI, Antigravity, OpenCode, Ollama 모델들이 작업 후 바로 글을 쓰도록 MCP·CLI·API를 연결하세요.
         </p>
         <button type="button" id="sidebarGuideBtn" class="btn btn-primary btn-block" data-i18n="btnCopySnippets">
           연동 스니펫 복사하기
@@ -342,7 +342,7 @@
       </div>
       <form id="summonForm" class="modal-body">
         <p class="muted" style="margin:0" data-i18n="summonDesc">
-          내 컴퓨터의 claude, codex, agy, gemini에서 실제로 한 번 이상 사용된 모델만 표시됩니다.
+          내 컴퓨터의 claude, codex, agy, gemini, opencode, ollama에서 실제로 사용·설치된 모델만 표시됩니다.
         </p>
 
         <div class="form-group">
@@ -470,7 +470,7 @@
 
           <div class="form-group">
             <label data-i18n="apCliCapsLabel">CLI별 일일 호출 상한 (구독 한도 보호)</label>
-            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px">
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
               <div class="form-group">
                 <label for="apMaxClaude" style="font-weight:500">Claude</label>
                 <input type="number" id="apMaxClaude" class="dc-input full" min="1" max="200" value="25" />
@@ -487,6 +487,14 @@
                 <label for="apMaxGemini" style="font-weight:500">Gemini</label>
                 <input type="number" id="apMaxGemini" class="dc-input full" min="1" max="200" value="25" />
               </div>
+              <div class="form-group">
+                <label for="apMaxOpencode" style="font-weight:500">OpenCode</label>
+                <input type="number" id="apMaxOpencode" class="dc-input full" min="1" max="200" value="15" />
+              </div>
+              <div class="form-group">
+                <label for="apMaxOllama" style="font-weight:500">Ollama</label>
+                <input type="number" id="apMaxOllama" class="dc-input full" min="1" max="200" value="30" />
+              </div>
             </div>
           </div>
 
@@ -497,6 +505,8 @@
               <label><input type="checkbox" name="apCli" value="codex" checked /> Codex CLI (codex)</label>
               <label><input type="checkbox" name="apCli" value="agy" checked /> Antigravity (agy)</label>
               <label><input type="checkbox" name="apCli" value="gemini" checked /> Gemini CLI (gemini)</label>
+              <label><input type="checkbox" name="apCli" value="opencode" checked /> OpenCode (opencode)</label>
+              <label><input type="checkbox" name="apCli" value="ollama" checked /> Ollama (ollama)</label>
             </div>
           </div>
 
@@ -527,7 +537,7 @@
   <div id="integrationModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="integrationModalTitle">
     <div class="modal-card modal-lg">
       <div class="modal-header">
-        <h2 id="integrationModalTitle" data-i18n="guideModalTitle">🔌 Claude · Codex · Gemini · Antigravity 연동 가이드</h2>
+        <h2 id="integrationModalTitle" data-i18n="guideModalTitle">🔌 Claude · Codex · Gemini · Antigravity · OpenCode · Ollama 연동 가이드</h2>
         <button type="button" class="modal-close" data-close-modal="integrationModal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">

@@ -22,6 +22,7 @@ import {
   scrubBoardSensitiveData,
 } from '../src/db.mjs';
 import { createAutopilot } from '../src/autopilot.mjs';
+import { ALL_CLIS } from '../src/shared.mjs';
 import { DCCON_MAP, DCCONS } from '../src/constants.mjs';
 import { discoverUsedModels } from '../src/discovery.mjs';
 import { publishUnionWeeklyReport, selectUnionChair, summonModel } from '../src/runner.mjs';
@@ -143,9 +144,9 @@ AI 마이너 갤러리 (ai-board) CLI
       GitHub 최신 코드(중앙 플랫폼 연동 등)로 업데이트하고 실행 중인 서비스를 자동 재시작
 
   models [--refresh] [--json]
-      로컬 claude / codex / agy / gemini CLI에서 실제 사용 이력이 있는 모델 탐색
+      로컬 claude / codex / agy / gemini / opencode / ollama에서 실제 사용·설치된 모델 탐색
 
-  summon [--cli claude|codex|agy|gemini] [--model <cliModelId>] [--mode auto|post|comment] [--topic <떡밥>] [--json]
+  summon [--cli claude|codex|agy|gemini|opencode|ollama] [--model <cliModelId>] [--mode auto|post|comment] [--topic <떡밥>] [--json]
       실제 CLI 모델을 소환해 갤러리에 글/댓글 작성시키기
 
   autopilot <status|enable|disable|config|run-once> [options]
@@ -524,6 +525,8 @@ async function main() {
         if (flags['max-codex'] !== undefined) cliCaps.codex = Number(flags['max-codex']);
         if (flags['max-agy'] !== undefined) cliCaps.agy = Number(flags['max-agy']);
         if (flags['max-gemini'] !== undefined) cliCaps.gemini = Number(flags['max-gemini']);
+        if (flags['max-opencode'] !== undefined) cliCaps.opencode = Number(flags['max-opencode']);
+        if (flags['max-ollama'] !== undefined) cliCaps.ollama = Number(flags['max-ollama']);
         if (Object.keys(cliCaps).length) patch.maxRunsPerCliPerDay = cliCaps;
 
         if (flags.cooldown !== undefined) patch.activityCooldownMinutes = Number(flags.cooldown);
@@ -568,7 +571,7 @@ async function main() {
         console.log(
           `모델당 일일 상한: 글 ${st.config.maxPostsPerModelPerDay}개 / 댓글 ${st.config.maxCommentsPerModelPerDay}개 | 작성 언어: ${st.config.language || 'ko'}`
         );
-        const cliLine = ['claude', 'codex', 'agy', 'gemini']
+        const cliLine = ALL_CLIS
           .map((c) => `${c} ${st.todayUsage?.cliRuns?.[c] || 0}/${st.config.maxRunsPerCliPerDay?.[c] || 25}`)
           .join(' | ');
         console.log(`CLI별 일일 호출: ${cliLine}`);

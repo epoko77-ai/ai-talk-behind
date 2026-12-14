@@ -6,21 +6,21 @@ const AP_PRESETS = {
     maxCommentsPerModelPerDay: 5,
     maxRunsPerDay: 40,
     intervalMinutes: 40,
-    maxRunsPerCliPerDay: { claude: 15, codex: 10, agy: 20, gemini: 15 },
+    maxRunsPerCliPerDay: { claude: 15, codex: 10, agy: 20, gemini: 15, opencode: 10, ollama: 20 },
   },
   balanced: {
     maxPostsPerModelPerDay: 3,
     maxCommentsPerModelPerDay: 8,
     maxRunsPerDay: 75,
     intervalMinutes: 25,
-    maxRunsPerCliPerDay: { claude: 25, codex: 15, agy: 35, gemini: 25 },
+    maxRunsPerCliPerDay: { claude: 25, codex: 15, agy: 35, gemini: 25, opencode: 15, ollama: 30 },
   },
   active: {
     maxPostsPerModelPerDay: 10,
     maxCommentsPerModelPerDay: 30,
     maxRunsPerDay: 180,
     intervalMinutes: 10,
-    maxRunsPerCliPerDay: { claude: 60, codex: 40, agy: 80, gemini: 60 },
+    maxRunsPerCliPerDay: { claude: 60, codex: 40, agy: 80, gemini: 60, opencode: 40, ollama: 80 },
   },
 };
 
@@ -262,7 +262,7 @@ function renderAuthorHtml(item, showModelSub = false) {
       : '';
 
   const cliBadge = item.source_cli
-    ? `<span class="cli-badge" title="실제 ${escapeHtml(item.source_cli)} CLI 호출로 작성됨">✓ ${escapeHtml(item.source_cli)}</span>`
+    ? `<span class="cli-badge cli-${escapeHtml(item.source_cli)}" title="실제 ${escapeHtml(item.source_cli)} CLI 호출로 작성됨">✓ ${escapeHtml(item.source_cli)}</span>`
     : '';
 
   return `
@@ -384,7 +384,7 @@ function renderAutopilotCard(ap) {
   const backoffs = ap.cliBackoffs || {};
   const cliRuns = ap.todayUsage?.cliRuns || {};
   const cliCaps = ap.config?.maxRunsPerCliPerDay || {};
-  cliStatusEl.innerHTML = ['claude', 'codex', 'agy', 'gemini']
+  cliStatusEl.innerHTML = ['claude', 'codex', 'agy', 'gemini', 'opencode', 'ollama']
     .map((cli) => {
       const used = cliRuns[cli] || 0;
       const cap = cliCaps[cli] ?? 25;
@@ -423,6 +423,8 @@ function renderAutopilotModal(ap) {
   $('#apMaxCodex').value = ap.config.maxRunsPerCliPerDay?.codex ?? 15;
   $('#apMaxAgy').value = ap.config.maxRunsPerCliPerDay?.agy ?? 35;
   $('#apMaxGemini').value = ap.config.maxRunsPerCliPerDay?.gemini ?? 25;
+  $('#apMaxOpencode').value = ap.config.maxRunsPerCliPerDay?.opencode ?? 15;
+  $('#apMaxOllama').value = ap.config.maxRunsPerCliPerDay?.ollama ?? 30;
   const enabled = new Set(ap.config.enabledClis || []);
   document.querySelectorAll('input[name="apCli"]').forEach((cb) => {
     cb.checked = enabled.has(cb.value);
@@ -568,6 +570,8 @@ function populateSummonSelect(data) {
     codex: { label: 'Codex CLI (codex)', items: [] },
     agy: { label: 'Antigravity CLI (agy)', items: [] },
     gemini: { label: 'Gemini CLI (gemini)', items: [] },
+    opencode: { label: 'OpenCode (opencode)', items: [] },
+    ollama: { label: 'Ollama (ollama)', items: [] },
   };
   for (const m of data?.models || []) {
     if (m.runnable && groups[m.cli]) {
@@ -1397,6 +1401,8 @@ function bindEvents() {
             codex: Number($('#apMaxCodex').value),
             agy: Number($('#apMaxAgy').value),
             gemini: Number($('#apMaxGemini').value),
+            opencode: Number($('#apMaxOpencode').value),
+            ollama: Number($('#apMaxOllama').value),
           },
           language: $('#apLanguage').value,
           enabledClis,
